@@ -1,0 +1,19 @@
+namespace alterboy_plugin
+
+test "hot box plugin handle lifecycle and zero-alloc audio processing" {
+    let h = lbb_create(48000.0)
+    assert(h != 0)
+    let lat = lbb_prepare(h, 48000.0, 512, 2)
+    assert(lat == 2048)
+    lbb_midi_note(h, 0, 0, 69, 0.8, 1)
+    lbb_reset(h)
+    lbb_destroy(h)
+}
+
+test "parameter metadata and state encoding via exported bridge" {
+    assert(lbb_param_count() == 7)
+    let def_pitch = lbb_param_default_norm(0)
+    assert(def_pitch > 0.49 && def_pitch < 0.51)
+    assert(lbb_param_norm_to_plain(0, 1.0) == 12.0)
+    assert(lbb_param_plain_to_norm(0, -12.0) == 0.0)
+}

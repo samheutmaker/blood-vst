@@ -1,0 +1,15 @@
+Package {
+    name: "alterboy_plugin"
+    version: "1.0.0"
+    deps: [
+        Dep { name: "vst3_sys", source: .Path { path: "../../../packages/vst3_sys" }, allow_ffi: true }
+        Dep { name: "vst3", source: .Path { path: "../../../packages/vst3" } }
+        Dep { name: "alterboy_dsp", source: .Path { path: "../dsp" }, caps: [.Fs] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "lbb_*",
+            "vst3_host_*",
+        ]
+    }
+}

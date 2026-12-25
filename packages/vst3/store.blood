@@ -1,0 +1,133 @@
+/// Lock-free atomic parameter store for zero-allocation audio-thread <-> UI/controller sync.
+namespace vst3
+
+pub const MAX_PARAMS: u64 = 16
+
+/// Fixed-capacity inline lock-free normalized `[0.0, 1.0]` parameter bank.
+/// Each slot is an `Atomic<u32>` holding `f32` IEEE-754 bits for fast RT loads/stores
+/// with zero heap indirection.
+pub struct ParamStore {
+    priv count: u64
+    priv s0: std.sync.Atomic<u32>
+    priv s1: std.sync.Atomic<u32>
+    priv s2: std.sync.Atomic<u32>
+    priv s3: std.sync.Atomic<u32>
+    priv s4: std.sync.Atomic<u32>
+    priv s5: std.sync.Atomic<u32>
+    priv s6: std.sync.Atomic<u32>
+    priv s7: std.sync.Atomic<u32>
+    priv s8: std.sync.Atomic<u32>
+    priv s9: std.sync.Atomic<u32>
+    priv s10: std.sync.Atomic<u32>
+    priv s11: std.sync.Atomic<u32>
+    priv s12: std.sync.Atomic<u32>
+    priv s13: std.sync.Atomic<u32>
+    priv s14: std.sync.Atomic<u32>
+    priv s15: std.sync.Atomic<u32>
+}
+
+priv fn def_bits(specs: [ParamSpec], idx: u64) -> u32 {
+    if idx < specs.len() {
+        std.f32.to_bits(specs[idx].default_normalized().to_f32())
+    } else {
+        0u32
+    }
+}
+
+/// Creates a `ParamStore` initialized from `specs` defaults.
+pub fn ParamStore.from_specs(specs: [ParamSpec]) -> ParamStore {
+    let n = if specs.len() > MAX_PARAMS { MAX_PARAMS } else { specs.len() }
+    ParamStore {
+        count: n
+        s0: std.sync.Atomic.new(def_bits(specs, 0))
+        s1: std.sync.Atomic.new(def_bits(specs, 1))
+        s2: std.sync.Atomic.new(def_bits(specs, 2))
+        s3: std.sync.Atomic.new(def_bits(specs, 3))
+        s4: std.sync.Atomic.new(def_bits(specs, 4))
+        s5: std.sync.Atomic.new(def_bits(specs, 5))
+        s6: std.sync.Atomic.new(def_bits(specs, 6))
+        s7: std.sync.Atomic.new(def_bits(specs, 7))
+        s8: std.sync.Atomic.new(def_bits(specs, 8))
+        s9: std.sync.Atomic.new(def_bits(specs, 9))
+        s10: std.sync.Atomic.new(def_bits(specs, 10))
+        s11: std.sync.Atomic.new(def_bits(specs, 11))
+        s12: std.sync.Atomic.new(def_bits(specs, 12))
+        s13: std.sync.Atomic.new(def_bits(specs, 13))
+        s14: std.sync.Atomic.new(def_bits(specs, 14))
+        s15: std.sync.Atomic.new(def_bits(specs, 15))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ParamStore.len(store: ParamStore) -> u64 {
+    store.count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ParamStore.load_bits(store: ParamStore, index: u64) -> u32 {
+    match index {
+        0 => store.s0.load(.Relaxed)
+        1 => store.s1.load(.Relaxed)
+        2 => store.s2.load(.Relaxed)
+        3 => store.s3.load(.Relaxed)
+        4 => store.s4.load(.Relaxed)
+        5 => store.s5.load(.Relaxed)
+        6 => store.s6.load(.Relaxed)
+        7 => store.s7.load(.Relaxed)
+        8 => store.s8.load(.Relaxed)
+        9 => store.s9.load(.Relaxed)
+        10 => store.s10.load(.Relaxed)
+        11 => store.s11.load(.Relaxed)
+        12 => store.s12.load(.Relaxed)
+        13 => store.s13.load(.Relaxed)
+        14 => store.s14.load(.Relaxed)
+        15 => store.s15.load(.Relaxed)
+        _ => 0u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ParamStore.store_bits(store: ParamStore, index: u64, bits: u32) {
+    match index {
+        0 => store.s0.store(bits, .Relaxed)
+        1 => store.s1.store(bits, .Relaxed)
+        2 => store.s2.store(bits, .Relaxed)
+        3 => store.s3.store(bits, .Relaxed)
+        4 => store.s4.store(bits, .Relaxed)
+        5 => store.s5.store(bits, .Relaxed)
+        6 => store.s6.store(bits, .Relaxed)
+        7 => store.s7.store(bits, .Relaxed)
+        8 => store.s8.store(bits, .Relaxed)
+        9 => store.s9.store(bits, .Relaxed)
+        10 => store.s10.store(bits, .Relaxed)
+        11 => store.s11.store(bits, .Relaxed)
+        12 => store.s12.store(bits, .Relaxed)
+        13 => store.s13.store(bits, .Relaxed)
+        14 => store.s14.store(bits, .Relaxed)
+        15 => store.s15.store(bits, .Relaxed)
+        _ => ()
+    }
+}
+
+/// Lock-free RT-safe normalized read in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn ParamStore.get_normalized(store: ParamStore, index: u64) -> f64 {
+    if index >= store.count { return 0.0 }
+    clamp01(std.f32.from_bits(store.load_bits(index)).to_f64())
+}
+
+/// Lock-free RT-safe normalized read as `f32` in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn ParamStore.get_normalized_f32(store: ParamStore, index: u64) -> f32 {
+    if index >= store.count { return 0.0 }
+    let v = std.f32.from_bits(store.load_bits(index))
+    if !std.f32.is_finite(v) { 0.0 } else if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+/// Lock-free RT-safe normalized write (clamped to `[0.0, 1.0]`).
+@budget(max_heap_allocs: 0)
+pub fn ParamStore.set_normalized(store: ParamStore, index: u64, value: f64) {
+    if index >= store.count { return }
+    let clamped = clamp01(value).to_f32()
+    store.store_bits(index, std.f32.to_bits(clamped))
+}

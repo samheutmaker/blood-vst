@@ -1,0 +1,362 @@
+/// Raw Steinberg VST3 binary ABI definitions for 64-bit macOS / Linux (`COM_COMPATIBLE = 0`).
+/// Defines `@repr(C)` structs, `TUID` layout & all core Steinberg interface IIDs,
+/// `tresult` status codes, VST3 enums, and UTF-16 `String128` conversion helpers.
+namespace vst3_sys
+
+// ---------------------------------------------------------------------------
+// Result codes (COM_COMPATIBLE = 0: macOS / Linux)
+// ---------------------------------------------------------------------------
+
+pub const K_NO_INTERFACE: i32 = -1
+pub const K_RESULT_OK: i32 = 0
+pub const K_RESULT_TRUE: i32 = 0
+pub const K_RESULT_FALSE: i32 = 1
+pub const K_INVALID_ARGUMENT: i32 = 2
+pub const K_NOT_IMPLEMENTED: i32 = 3
+pub const K_INTERNAL_ERROR: i32 = 4
+pub const K_NOT_INITIALIZED: i32 = 5
+pub const K_OUT_OF_MEMORY: i32 = 6
+
+// ---------------------------------------------------------------------------
+// VST3 Enumerations & Constants
+// ---------------------------------------------------------------------------
+
+pub const K_MANY_INSTANCES: i32 = 0x7FFFFFFF
+
+// PFactoryInfo flags
+pub const K_NO_FLAGS: i32 = 0
+pub const K_CLASSES_DISCARDABLE: i32 = 1
+pub const K_LICENSE_CHECK: i32 = 2
+pub const K_COMPONENT_NON_DISCARDABLE: i32 = 8
+pub const K_UNICODE: i32 = 16
+
+// PClassInfo2 class flags
+pub const K_DISTRIBUTABLE: u32 = 1
+pub const K_SIMPLE_MODE_SUPPORTED: u32 = 2
+
+// MediaType
+pub const K_MEDIA_AUDIO: i32 = 0
+pub const K_MEDIA_EVENT: i32 = 1
+
+// BusDirection
+pub const K_BUS_INPUT: i32 = 0
+pub const K_BUS_OUTPUT: i32 = 1
+
+// BusType
+pub const K_BUS_MAIN: i32 = 0
+pub const K_BUS_AUX: i32 = 1
+
+// BusFlags
+pub const K_BUS_DEFAULT_ACTIVE: u32 = 1
+
+// SymbolicSampleSize
+pub const K_SAMPLE_32: i32 = 0
+pub const K_SAMPLE_64: i32 = 1
+
+// ProcessModes
+pub const K_PROCESS_REALTIME: i32 = 0
+pub const K_PROCESS_PREFETCH: i32 = 1
+pub const K_PROCESS_OFFLINE: i32 = 2
+
+// SpeakerArrangement bitmasks
+pub const K_SPEAKER_EMPTY: u64 = 0
+pub const K_SPEAKER_L: u64 = 1u64 << 0
+pub const K_SPEAKER_R: u64 = 1u64 << 1
+pub const K_SPEAKER_M: u64 = 1u64 << 19
+pub const K_ARR_MONO: u64 = K_SPEAKER_M
+pub const K_ARR_STEREO: u64 = K_SPEAKER_L | K_SPEAKER_R
+
+// ParameterInfo flags
+pub const K_PARAM_NO_FLAGS: i32 = 0
+pub const K_PARAM_CAN_AUTOMATE: i32 = 1 << 0
+pub const K_PARAM_IS_READ_ONLY: i32 = 1 << 1
+pub const K_PARAM_IS_WRAP_AROUND: i32 = 1 << 2
+pub const K_PARAM_IS_LIST: i32 = 1 << 3
+pub const K_PARAM_IS_HIDDEN: i32 = 1 << 4
+pub const K_PARAM_IS_PROGRAM_CHANGE: i32 = 1 << 15
+pub const K_PARAM_IS_BYPASS: i32 = 1 << 16
+
+// Tail samples
+pub const K_NO_TAIL: u32 = 0
+pub const K_INFINITE_TAIL: u32 = 0xFFFFFFFF
+
+// Event types
+pub const K_EVENT_NOTE_ON: i32 = 0
+pub const K_EVENT_NOTE_OFF: i32 = 1
+
+// IBStream seek modes
+pub const K_IB_SEEK_SET: i32 = 0
+pub const K_IB_SEEK_CUR: i32 = 1
+pub const K_IB_SEEK_END: i32 = 2
+
+// ---------------------------------------------------------------------------
+// 16-byte TUID (Big-endian across all 4 u32 words on macOS / Linux)
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy, Eq)
+pub struct Tuid {
+    pub bytes: [u8; 16]
+}
+
+/// Builds a macOS/Linux (`COM_COMPATIBLE = 0`) VST3 `TUID` from 4 `u32` words (`INLINE_UID`).
+pub fn inline_uid(l1: u32, l2: u32, l3: u32, l4: u32) -> Tuid {
+    Tuid {
+        bytes: [
+            ((l1 >> 24) & 0xFF).to_u8(),
+            ((l1 >> 16) & 0xFF).to_u8(),
+            ((l1 >> 8) & 0xFF).to_u8(),
+            (l1 & 0xFF).to_u8(),
+            ((l2 >> 24) & 0xFF).to_u8(),
+            ((l2 >> 16) & 0xFF).to_u8(),
+            ((l2 >> 8) & 0xFF).to_u8(),
+            (l2 & 0xFF).to_u8(),
+            ((l3 >> 24) & 0xFF).to_u8(),
+            ((l3 >> 16) & 0xFF).to_u8(),
+            ((l3 >> 8) & 0xFF).to_u8(),
+            (l3 & 0xFF).to_u8(),
+            ((l4 >> 24) & 0xFF).to_u8(),
+            ((l4 >> 16) & 0xFF).to_u8(),
+            ((l4 >> 8) & 0xFF).to_u8(),
+            (l4 & 0xFF).to_u8(),
+        ],
+    }
+}
+
+/// Compares a raw 16-byte `TUID` pointer against a known `Tuid`.
+pub fn tuid_ptr_eq(ptr: std.ffi.Ptr<u8>, target: Tuid) -> bool needs { std.Unsafe } {
+    if ptr.is_null() { return false }
+    for i in 0..16u64 {
+        if ptr.read_at(i) != target.bytes[i] {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Standard Steinberg Interface IIDs
+// ---------------------------------------------------------------------------
+
+pub fn iid_funknown() -> Tuid { inline_uid(0x00000000, 0x00000000, 0xC0000000, 0x00000046) }
+pub fn iid_iplugin_base() -> Tuid { inline_uid(0x22888DDB, 0x156E45AE, 0x8358B348, 0x08190625) }
+pub fn iid_iplugin_factory() -> Tuid { inline_uid(0x7A4D811C, 0x52114A1F, 0xAED9D2EE, 0x0B43BF9F) }
+pub fn iid_iplugin_factory2() -> Tuid { inline_uid(0x0007B650, 0xF24B4C0B, 0xA464EDB9, 0xF00B2ABB) }
+pub fn iid_iplugin_factory3() -> Tuid { inline_uid(0x4555A2AB, 0xC1234E57, 0x9B122910, 0x36878931) }
+pub fn iid_icomponent() -> Tuid { inline_uid(0xE831FF31, 0xF2D54301, 0x928EBBEE, 0x25697802) }
+pub fn iid_iaudio_processor() -> Tuid { inline_uid(0x42043F99, 0xB7DA453C, 0xA569E79D, 0x9AAEC33D) }
+pub fn iid_iprocess_context_requirements() -> Tuid { inline_uid(0x2A654303, 0xEF764E3D, 0x95B5FE83, 0x730EF6D0) }
+pub fn iid_iedit_controller() -> Tuid { inline_uid(0xDCD7BBE3, 0x7742448D, 0xA874AACC, 0x979C759E) }
+pub fn iid_iedit_controller2() -> Tuid { inline_uid(0x7F4EFE59, 0xF3204967, 0xAC27A3AE, 0xAFB63038) }
+pub fn iid_icomponent_handler() -> Tuid { inline_uid(0x93A0BEA3, 0x0BD045DB, 0x8E890B0C, 0xC1E46AC6) }
+pub fn iid_icomponent_handler2() -> Tuid { inline_uid(0xF040B4B3, 0xA36045EC, 0xABCDC045, 0xB4D5A2CC) }
+pub fn iid_iparameter_changes() -> Tuid { inline_uid(0xA4779663, 0x0BB64A56, 0xB44384A8, 0x466FEB9D) }
+pub fn iid_iparam_value_queue() -> Tuid { inline_uid(0x01263A18, 0xED074F6F, 0x98C9D356, 0x4686F9BA) }
+pub fn iid_ievent_list() -> Tuid { inline_uid(0x3A2C4214, 0x346349FE, 0xB2C4F397, 0xB9695A44) }
+pub fn iid_ibstream() -> Tuid { inline_uid(0xC3BF6EA2, 0x30994752, 0x9B6BF990, 0x1EE33E9B) }
+pub fn iid_iplug_view() -> Tuid { inline_uid(0x5BC32507, 0xD06049EA, 0xA6151B52, 0x2B755B29) }
+pub fn iid_iplug_frame() -> Tuid { inline_uid(0x367FAF01, 0xAFA94693, 0x8D4DA2A0, 0xED0882A3) }
+
+// ---------------------------------------------------------------------------
+// Core @repr(C) VST3 ABI Structures (64-bit natural alignment)
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct PFactoryInfo {
+    pub vendor: [u8; 64]
+    pub url: [u8; 256]
+    pub email: [u8; 128]
+    pub flags: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct PClassInfo {
+    pub cid: [u8; 16]
+    pub cardinality: i32
+    pub category: [u8; 32]
+    pub name: [u8; 64]
+}
+
+@repr(C) @derive(Copy)
+pub struct PClassInfo2 {
+    pub cid: [u8; 16]
+    pub cardinality: i32
+    pub category: [u8; 32]
+    pub name: [u8; 64]
+    pub class_flags: u32
+    pub sub_categories: [u8; 128]
+    pub vendor: [u8; 64]
+    pub version: [u8; 64]
+    pub sdk_version: [u8; 64]
+}
+
+@repr(C) @derive(Copy)
+pub struct PClassInfoW {
+    pub cid: [u8; 16]
+    pub cardinality: i32
+    pub category: [u8; 32]
+    pub name: [u16; 64]
+    pub class_flags: u32
+    pub sub_categories: [u8; 128]
+    pub vendor: [u16; 64]
+    pub version: [u16; 64]
+    pub sdk_version: [u16; 64]
+}
+
+@repr(C) @derive(Copy)
+pub struct BusInfo {
+    pub media_type: i32
+    pub direction: i32
+    pub channel_count: i32
+    pub name: [u16; 128]
+    pub bus_type: i32
+    pub flags: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct RoutingInfo {
+    pub media_type: i32
+    pub bus_index: i32
+    pub channel: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct ProcessSetup {
+    pub process_mode: i32
+    pub symbolic_sample_size: i32
+    pub max_samples_per_block: i32
+    pub sample_rate: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct AudioBusBuffers {
+    pub num_channels: i32
+    pub silence_flags: u64
+    pub channel_buffers: std.ffi.MutPtr<std.ffi.MutPtr<f32>>
+}
+
+@repr(C) @derive(Copy)
+pub struct ProcessData {
+    pub process_mode: i32
+    pub symbolic_sample_size: i32
+    pub num_samples: i32
+    pub num_inputs: i32
+    pub num_outputs: i32
+    pub inputs: std.ffi.MutPtr<AudioBusBuffers>
+    pub outputs: std.ffi.MutPtr<AudioBusBuffers>
+    pub input_param_changes: std.ffi.MutPtr<u8>
+    pub output_param_changes: std.ffi.MutPtr<u8>
+    pub input_events: std.ffi.MutPtr<u8>
+    pub output_events: std.ffi.MutPtr<u8>
+    pub process_context: std.ffi.MutPtr<u8>
+}
+
+@repr(C) @derive(Copy)
+pub struct ParameterInfo {
+    pub id: u32
+    pub title: [u16; 128]
+    pub short_title: [u16; 128]
+    pub units: [u16; 128]
+    pub step_count: i32
+    pub default_normalized_value: f64
+    pub unit_id: i32
+    pub flags: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct ViewRect {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+// ---------------------------------------------------------------------------
+// String Marshaling Helpers (UTF-8 <-> Fixed ASCII / UTF-16 String128)
+// ---------------------------------------------------------------------------
+
+pub fn write_ascii_buf(src: str, mut dst: [u8]) {
+    let cap = dst.len()
+    if cap == 0 { return }
+    let max_copy = cap - 1
+    let n = if src.len() < max_copy { src.len() } else { max_copy }
+    for i in 0..n {
+        dst[i] = src.byte(i)
+    }
+    for i in n..cap {
+        dst[i] = 0
+    }
+}
+
+pub fn write_utf16_buf(src: str, mut dst: [u16]) {
+    let cap = dst.len()
+    if cap == 0 { return }
+    let max_copy = cap - 1
+    let idx: u64 = 0
+    for c in src.chars() {
+        if idx >= max_copy { break }
+        if c <= 0xFFFF {
+            dst[idx] = c.to_u16()
+            idx += 1
+        }
+    }
+    for i in idx..cap {
+        dst[i] = 0
+    }
+}
+
+pub fn write_utf16_ptr(src: str, dst: std.ffi.MutPtr<u16>, cap: u64) needs { std.Unsafe } {
+    if dst.is_null() || cap == 0 { return }
+    let max_copy = cap - 1
+    let idx: u64 = 0
+    for c in src.chars() {
+        if idx >= max_copy { break }
+        if c <= 0xFFFF {
+            dst.write_at(idx, c.to_u16())
+            idx += 1
+        }
+    }
+    dst.write_at(idx, 0u16)
+}
+
+pub fn read_utf16_ptr(src: std.ffi.Ptr<u16>, max_len: u64) -> str needs { std.Unsafe } {
+    if src.is_null() { return "" }
+    let out = std.bytes.Bytes.new()
+    for i in 0..max_len {
+        let ch = src.read_at(i)
+        if ch == 0 { break }
+        if ch < 128 {
+            out.push_byte(ch.to_u8())
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Host COM Trampoline Extern Service (backed by c_shim/vst3_host_trampolines.c)
+// ---------------------------------------------------------------------------
+
+pub extern service HostCom {
+    fn unknown_add_ref(obj: std.ffi.MutPtr<u8>) -> u32 = "vst3_host_unknown_add_ref"
+    fn unknown_release(obj: std.ffi.MutPtr<u8>) -> u32 = "vst3_host_unknown_release"
+
+    fn bstream_read(stream: std.ffi.MutPtr<u8>, buf: std.ffi.MutPtr<u8>, num_bytes: i32, out_read: std.ffi.MutPtr<i32>) -> i32 = "vst3_host_bstream_read"
+    fn bstream_write(stream: std.ffi.MutPtr<u8>, buf: std.ffi.Ptr<u8>, num_bytes: i32, out_written: std.ffi.MutPtr<i32>) -> i32 = "vst3_host_bstream_write"
+    fn bstream_seek(stream: std.ffi.MutPtr<u8>, pos: i64, mode: i32, out_pos: std.ffi.MutPtr<i64>) -> i32 = "vst3_host_bstream_seek"
+    fn bstream_tell(stream: std.ffi.MutPtr<u8>, out_pos: std.ffi.MutPtr<i64>) -> i32 = "vst3_host_bstream_tell"
+
+    fn param_changes_count(changes: std.ffi.MutPtr<u8>) -> i32 = "vst3_host_param_changes_count"
+    fn param_changes_data(changes: std.ffi.MutPtr<u8>, index: i32) -> std.ffi.MutPtr<u8> = "vst3_host_param_changes_data"
+    fn param_queue_id(queue: std.ffi.MutPtr<u8>) -> u32 = "vst3_host_param_queue_id"
+    fn param_queue_count(queue: std.ffi.MutPtr<u8>) -> i32 = "vst3_host_param_queue_count"
+    fn param_queue_point(queue: std.ffi.MutPtr<u8>, index: i32, out_offset: std.ffi.MutPtr<i32>, out_val: std.ffi.MutPtr<f64>) -> i32 = "vst3_host_param_queue_point"
+
+    fn event_list_count(list: std.ffi.MutPtr<u8>) -> i32 = "vst3_host_event_list_count"
+    fn event_list_get_note(list: std.ffi.MutPtr<u8>, index: i32, out_offset: std.ffi.MutPtr<i32>, out_ch: std.ffi.MutPtr<i32>, out_pitch: std.ffi.MutPtr<i32>, out_vel: std.ffi.MutPtr<f32>) -> i32 = "vst3_host_event_list_get_note"
+
+    fn handler_begin_edit(handler: std.ffi.MutPtr<u8>, id: u32) -> i32 = "vst3_host_handler_begin_edit"
+    fn handler_perform_edit(handler: std.ffi.MutPtr<u8>, id: u32, val: f64) -> i32 = "vst3_host_handler_perform_edit"
+    fn handler_end_edit(handler: std.ffi.MutPtr<u8>, id: u32) -> i32 = "vst3_host_handler_end_edit"
+    fn handler_restart(handler: std.ffi.MutPtr<u8>, flags: i32) -> i32 = "vst3_host_handler_restart"
+
+    fn frame_resize(frame: std.ffi.MutPtr<u8>, view: std.ffi.MutPtr<u8>, left: i32, top: i32, right: i32, bottom: i32) -> i32 = "vst3_host_frame_resize"
+}

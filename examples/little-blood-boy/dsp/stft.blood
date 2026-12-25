@@ -1,0 +1,348 @@
+/// Real-time zero-allocation streaming STFT Phase Vocoder with:
+/// - Laroche & Dolson Scaled Identity Phase Locking (reduces vocal phasiness)
+/// - Independent Formant Shifting via Liftered Real Cepstrum spectral envelope warping
+/// - Exact COLA `sqrt(Hann)` windowing (75% overlap, N=2048, hop=512)
+/// Uses Blood's first-party `pkg/audio` `fft_radix2_inplace`, `ifft_radix2_inplace`, and `hann_window`.
+namespace alterboy_dsp
+
+pub const STFT_N: u64 = 2048
+pub const STFT_HOP: u64 = 512
+pub const STFT_HALF: u64 = 1025 // STFT_N / 2 + 1
+
+/// Wraps angle in radians into `(-PI, PI]`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn wrap_phase(p: f32) -> f32 {
+    let pi = std.f32.PI
+    let tau = std.f32.TAU
+    let x = p + pi
+    let k = std.f32.floor(x / tau)
+    x - k * tau - pi
+}
+
+/// One mono channel of streaming STFT phase-vocoder + cepstral formant shifting.
+/// All buffers are allocated once in `new()` and reused forever with zero heap allocations.
+pub struct StftChannel {
+    priv sample_rate: f32
+    priv lifter_cutoff: u64
+    priv win: Vec<f32>
+    priv in_fifo: Vec<f32>
+    priv out_accum: Vec<f32>
+    priv out_fifo: Vec<f32>
+    priv fifo_pos: u64
+
+    // Pre-allocated FFT & spectral work buffers
+    priv fft_re: Vec<f32>
+    priv fft_im: Vec<f32>
+    priv cep_re: Vec<f32>
+    priv cep_im: Vec<f32>
+    priv mag: Vec<f32>
+    priv phase: Vec<f32>
+    priv prev_phase: Vec<f32>
+    priv syn_phase: Vec<f32>
+    priv true_freq: Vec<f32>
+    priv env: Vec<f32>
+    priv out_mag: Vec<f32>
+    priv out_phase: Vec<f32>
+    priv peak_bin: Vec<u32>
+    priv peak_rot: Vec<f32>
+}
+
+pub fn StftChannel.new(sample_rate: f32) -> StftChannel {
+    let sr = if sample_rate > 8000.0 { sample_rate } else { 48000.0 }
+    // Periodic Hann window `h[i]` sums to 2.0 at 75% overlap (hop = N/4).
+    // Using `sqrt(h[i] * 0.5)` for both analysis and synthesis gives exact 1.0 COLA unity!
+    let hann = audio.hann_window(STFT_N)
+    let win: Vec<f32> = Vec.filled(STFT_N, 0.0)
+    for i in 0..STFT_N {
+        let v = hann[i] * 0.5
+        win[i] = if v > 0.0 { std.f32.sqrt(v) } else { 0.0 }
+    }
+    // Quefrency cutoff ~ sr / 1250 Hz (keeps vocal tract formants, strips pitch harmonics)
+    let qc = std.num.clamp((sr / 1250.0).to_u64(), 16u64, 96u64)
+
+    StftChannel {
+        sample_rate: sr
+        lifter_cutoff: qc
+        win
+        in_fifo: Vec.filled(STFT_N, 0.0)
+        out_accum: Vec.filled(STFT_N * 2, 0.0)
+        out_fifo: Vec.filled(STFT_HOP, 0.0)
+        fifo_pos: 0
+        fft_re: Vec.filled(STFT_N, 0.0)
+        fft_im: Vec.filled(STFT_N, 0.0)
+        cep_re: Vec.filled(STFT_N, 0.0)
+        cep_im: Vec.filled(STFT_N, 0.0)
+        mag: Vec.filled(STFT_HALF, 0.0)
+        phase: Vec.filled(STFT_HALF, 0.0)
+        prev_phase: Vec.filled(STFT_HALF, 0.0)
+        syn_phase: Vec.filled(STFT_HALF, 0.0)
+        true_freq: Vec.filled(STFT_HALF, 0.0)
+        env: Vec.filled(STFT_HALF, 1.0)
+        out_mag: Vec.filled(STFT_HALF, 0.0)
+        out_phase: Vec.filled(STFT_HALF, 0.0)
+        peak_bin: Vec.filled(STFT_HALF, 0u32)
+        peak_rot: Vec.filled(STFT_HALF, 0.0)
+    }
+}
+
+pub fn StftChannel.set_sample_rate(mut ch: StftChannel, sample_rate: f32) {
+    let sr = if sample_rate > 8000.0 { sample_rate } else { 48000.0 }
+    ch.sample_rate = sr
+    ch.lifter_cutoff = std.num.clamp((sr / 1250.0).to_u64(), 16u64, 96u64)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn StftChannel.reset(mut ch: StftChannel) {
+    for i in 0..STFT_N {
+        ch.in_fifo[i] = 0.0
+    }
+    for i in 0..(STFT_N * 2) {
+        ch.out_accum[i] = 0.0
+    }
+    for i in 0..STFT_HOP {
+        ch.out_fifo[i] = 0.0
+    }
+    for k in 0..STFT_HALF {
+        ch.prev_phase[k] = 0.0
+        ch.syn_phase[k] = 0.0
+    }
+    ch.fifo_pos = 0
+}
+
+/// Computes smooth vocal-tract spectral envelope `ch.env[0..STFT_HALF]` using a
+/// cosine-tapered low-time liftered real cepstrum. Strictly zero allocations.
+@budget(max_heap_allocs: 0)
+priv fn StftChannel.compute_cepstral_envelope(mut ch: StftChannel) {
+    let eps: f32 = 1.0e-6
+    for k in 0..STFT_HALF {
+        let m = if ch.mag[k] > eps { ch.mag[k] } else { eps }
+        let lm = std.f32.ln(m)
+        ch.cep_re[k] = lm
+        ch.cep_im[k] = 0.0
+        if k > 0 && k < STFT_HALF - 1 {
+            ch.cep_re[STFT_N - k] = lm
+            ch.cep_im[STFT_N - k] = 0.0
+        }
+    }
+    audio.ifft_radix2_inplace(mut ch.cep_re, mut ch.cep_im, STFT_N)
+
+    // Cosine-tapered low-time lifter keeping quefrencies [0..qc] and mirror [N-qc..N)
+    let qc = ch.lifter_cutoff
+    let taper = 8u64
+    let hi = qc + taper
+    for q in 0..STFT_HALF {
+        let w: f32 = if q <= qc {
+            1.0
+        } else if q < hi {
+            let t = (q - qc).to_f32() / taper.to_f32()
+            0.5 * (1.0 + std.f32.cos(std.f32.PI * t))
+        } else {
+            0.0
+        }
+        ch.cep_re[q] = ch.cep_re[q] * w
+        ch.cep_im[q] = 0.0
+        if q > 0 && q < STFT_HALF - 1 {
+            ch.cep_re[STFT_N - q] = ch.cep_re[STFT_N - q] * w
+            ch.cep_im[STFT_N - q] = 0.0
+        }
+    }
+    audio.fft_radix2_inplace(mut ch.cep_re, mut ch.cep_im, STFT_N)
+
+    for k in 0..STFT_HALF {
+        let v = audio.clamp_f32(ch.cep_re[k], -12.0, 12.0)
+        ch.env[k] = std.f32.exp(v)
+    }
+}
+
+/// Processes one STFT hop frame with independent `pitch_ratio` and `formant_ratio`.
+/// When `robot_mode` is true, locks bin phases to zero-dispersion harmonic synthesis.
+@budget(max_heap_allocs: 0)
+priv fn StftChannel.process_frame(mut ch: StftChannel, pitch_ratio: f32, formant_ratio: f32, robot_mode: bool) {
+    let pr = audio.clamp_f32(pitch_ratio, 0.25, 4.0)
+    let fr = audio.clamp_f32(formant_ratio, 0.35, 3.0)
+
+    // 1. Window current input frame into FFT buffers
+    for i in 0..STFT_N {
+        ch.fft_re[i] = ch.in_fifo[i] * ch.win[i]
+        ch.fft_im[i] = 0.0
+    }
+
+    // Unity fast-path: bypass spectral warping when pitch & formant are neutral and not in robot mode
+    let near_unity = !robot_mode && (pr - 1.0) > -0.001 && (pr - 1.0) < 0.001 && (fr - 1.0) > -0.001 && (fr - 1.0) < 0.001
+    if near_unity {
+        for i in 0..STFT_N {
+            ch.out_accum[i] = ch.out_accum[i] + ch.in_fifo[i] * ch.win[i] * ch.win[i]
+        }
+        return
+    }
+
+    // 2. Forward FFT -> polar (magnitude, phase) & instantaneous bin frequency
+    audio.fft_radix2_inplace(mut ch.fft_re, mut ch.fft_im, STFT_N)
+
+    let exp_step = std.f32.TAU * STFT_HOP.to_f32() / STFT_N.to_f32()
+    for k in 0..STFT_HALF {
+        let re = ch.fft_re[k]
+        let im = ch.fft_im[k]
+        ch.mag[k] = std.f32.sqrt(re * re + im * im)
+        let ph = std.f32.atan2(im, re)
+        ch.phase[k] = ph
+        let dp = wrap_phase(ph - ch.prev_phase[k] - k.to_f32() * exp_step)
+        ch.prev_phase[k] = ph
+        ch.true_freq[k] = (k.to_f32() * exp_step + dp) / STFT_HOP.to_f32()
+    }
+
+    // 3. Spectral envelope extraction for independent formant preservation / shifting
+    let need_formant = (fr - pr) < -0.002 || (fr - pr) > 0.002 || (fr - 1.0) < -0.002 || (fr - 1.0) > 0.002
+    if need_formant {
+        ch.compute_cepstral_envelope()
+    } else {
+        for k in 0..STFT_HALF {
+            ch.env[k] = 1.0
+        }
+    }
+
+    // 4. Identify local magnitude peaks & assign nearest peak (Laroche & Dolson phase locking)
+    let last_peak: u32 = 0
+    for k in 0..STFT_HALF {
+        let is_pk = if k > 1 && k + 1 < STFT_HALF {
+            ch.mag[k] > ch.mag[k - 1] && ch.mag[k] >= ch.mag[k + 1]
+        } else {
+            k == 0
+        }
+        if is_pk {
+            last_peak = k.to_u32()
+        }
+        ch.peak_bin[k] = last_peak
+    }
+    // Refine region-of-influence boundaries to midpoint between consecutive peaks
+    let next_peak: u32 = (STFT_HALF - 1).to_u32()
+    let idx = STFT_HALF
+    while idx > 0 {
+        idx -= 1
+        let k = idx
+        if k > 1 && k + 1 < STFT_HALF && ch.mag[k] > ch.mag[k - 1] && ch.mag[k] >= ch.mag[k + 1] {
+            next_peak = k.to_u32()
+        }
+        let lp = ch.peak_bin[k].to_u64()
+        let np = next_peak.to_u64()
+        if np >= k && k >= lp && (np - k) < (k - lp) {
+            ch.peak_bin[k] = next_peak
+        }
+    }
+
+    // Clear synthesis bins
+    for k in 0..STFT_HALF {
+        ch.out_mag[k] = 0.0
+        ch.out_phase[k] = 0.0
+        ch.peak_rot[k] = 0.0
+    }
+
+    // 5. Propagate peak synthesis phases & map shifted excitation bins
+    let hop_f = STFT_HOP.to_f32()
+    for k in 0..STFT_HALF {
+        let dst_f = k.to_f32() * pr
+        let dst = std.f32.round(dst_f).to_u64()
+        if dst < STFT_HALF {
+            let env_k = if ch.env[k] > 1.0e-4 { ch.env[k] } else { 1.0e-4 }
+            let exc_mag = if need_formant { ch.mag[k] / env_k } else { ch.mag[k] }
+            let is_peak_self = ch.peak_bin[k].to_u64() == k
+            if is_peak_self {
+                let next_syn = if robot_mode {
+                    // Robot mode locks phase strictly to the target bin grid for classic vocoder tone
+                    wrap_phase(ch.syn_phase[dst] + dst.to_f32() * exp_step)
+                } else {
+                    wrap_phase(ch.syn_phase[dst] + ch.true_freq[k] * pr * hop_f)
+                }
+                ch.syn_phase[dst] = next_syn
+                ch.peak_rot[k] = wrap_phase(next_syn - ch.phase[k])
+            }
+            // Keep strongest contributor's phase at each destination bin, accumulate magnitude
+            if exc_mag > ch.out_mag[dst] {
+                let pk = ch.peak_bin[k].to_u64()
+                let rot = ch.peak_rot[pk]
+                let ph_out = if robot_mode {
+                    ch.syn_phase[dst]
+                } else if is_peak_self {
+                    ch.syn_phase[dst]
+                } else {
+                    wrap_phase(ch.phase[k] + rot)
+                }
+                ch.out_phase[dst] = ph_out
+                ch.syn_phase[dst] = ph_out
+            }
+            ch.out_mag[dst] = ch.out_mag[dst] + exc_mag
+        }
+    }
+
+    // 6. Re-apply formant-warped spectral envelope `env[m / fr]` (linear interpolation)
+    let max_bin_f = (STFT_HALF - 1).to_f32()
+    for m in 0..STFT_HALF {
+        let final_mag = if need_formant {
+            let src_f = m.to_f32() / fr
+            if src_f >= max_bin_f {
+                ch.out_mag[m] * ch.env[STFT_HALF - 1]
+            } else {
+                let i0 = std.f32.floor(src_f).to_u64()
+                let frac = src_f - i0.to_f32()
+                let e0 = ch.env[i0]
+                let e1 = ch.env[i0 + 1]
+                let warped_env = e0 + frac * (e1 - e0)
+                // Clamp extreme formant boosts to prevent instability
+                let safe_env = audio.clamp_f32(warped_env, 0.0, 24.0)
+                ch.out_mag[m] * safe_env
+            }
+        } else {
+            ch.out_mag[m]
+        }
+
+        let (sp, cp) = std.f32.sin_cos(ch.out_phase[m])
+        let re = final_mag * cp
+        let im = final_mag * sp
+        ch.fft_re[m] = re
+        ch.fft_im[m] = im
+        if m > 0 && m < STFT_HALF - 1 {
+            ch.fft_re[STFT_N - m] = re
+            ch.fft_im[STFT_N - m] = -im
+        }
+    }
+    ch.fft_im[0] = 0.0
+    ch.fft_im[STFT_HALF - 1] = 0.0
+
+    // 7. Inverse FFT & COLA overlap-add
+    audio.ifft_radix2_inplace(mut ch.fft_re, mut ch.fft_im, STFT_N)
+    for i in 0..STFT_N {
+        ch.out_accum[i] = ch.out_accum[i] + audio.denorm_guard(ch.fft_re[i] * ch.win[i])
+    }
+}
+
+/// Processes one audio sample through the streaming STFT vocoder.
+/// Latency is exactly `STFT_N` (2048) samples. Strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn StftChannel.step(mut ch: StftChannel, x: f32, pitch_ratio: f32, formant_ratio: f32, robot_mode: bool) -> f32 {
+    let latency_offset = STFT_N - STFT_HOP
+    ch.in_fifo[latency_offset + ch.fifo_pos] = audio.denorm_guard(x)
+    let out_sample = ch.out_fifo[ch.fifo_pos]
+    ch.fifo_pos += 1
+
+    if ch.fifo_pos >= STFT_HOP {
+        ch.fifo_pos = 0
+        ch.process_frame(pitch_ratio, formant_ratio, robot_mode)
+
+        // Emit next STFT_HOP samples from overlap-add accumulator & shift buffers by STFT_HOP
+        for i in 0..STFT_HOP {
+            ch.out_fifo[i] = ch.out_accum[i]
+        }
+        for i in 0..STFT_N {
+            ch.out_accum[i] = ch.out_accum[i + STFT_HOP]
+        }
+        for i in STFT_N..(STFT_N + STFT_HOP) {
+            ch.out_accum[i] = 0.0
+        }
+        for i in 0..latency_offset {
+            ch.in_fifo[i] = ch.in_fifo[i + STFT_HOP]
+        }
+    }
+
+    out_sample
+}

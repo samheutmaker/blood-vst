@@ -1,0 +1,101 @@
+/// Parameter definitions & metadata for LittleBloodBoy (Soundtoys Little AlterBoy-inspired vocal processor).
+namespace alterboy_dsp
+
+pub const PARAM_PITCH: u32 = 0
+pub const PARAM_FORMANT: u32 = 1
+pub const PARAM_LINK: u32 = 2
+pub const PARAM_MODE: u32 = 3
+pub const PARAM_DRIVE: u32 = 4
+pub const PARAM_MIX: u32 = 5
+pub const PARAM_BYPASS: u32 = 6
+pub const PARAM_COUNT: u64 = 7
+
+pub const MODE_TRANSPOSE: u32 = 0
+pub const MODE_QUANTIZE: u32 = 1
+pub const MODE_ROBOT: u32 = 2
+
+/// Unique 16-byte VST3 Class UID for LittleBloodBoy ("BLD1-ALTR-BOY1-VST3").
+pub fn plugin_class_uid() -> [u8; 16] {
+    [
+        0x42, 0x4C, 0x44, 0x31,
+        0x41, 0x4C, 0x54, 0x52,
+        0x42, 0x4F, 0x59, 0x31,
+        0x56, 0x53, 0x54, 0x33,
+    ]
+}
+
+/// Static plugin metadata shared across VST3 and AUv2.
+pub fn plugin_meta() -> vst3.PluginMeta {
+    vst3.PluginMeta {
+        vendor: "BloodAudio"
+        url: "https://github.com/anomalyco/blood"
+        email: "audio@blood-lang.dev"
+        name: "LittleBloodBoy"
+        version: "1.0.0"
+        sdk_version: "VST 3.7.11"
+        sub_categories: "Fx|Pitch Shift"
+        class_uid: plugin_class_uid()
+    }
+}
+
+/// Returns the canonical parameter specifications for LittleBloodBoy.
+pub fn param_specs() -> Vec<vst3.ParamSpec> {
+    [
+        vst3.ParamSpec {
+            id: PARAM_PITCH
+            name: "Pitch"
+            short_name: "Pitch"
+            units: "st"
+            kind: .Float { min: -12.0, max: 12.0, default: 0.0, decimals: 1 }
+            flags: vst3.PARAM_FLAG_AUTOMATABLE
+        }
+        vst3.ParamSpec {
+            id: PARAM_FORMANT
+            name: "Formant"
+            short_name: "Formant"
+            units: "st"
+            kind: .Float { min: -12.0, max: 12.0, default: 0.0, decimals: 1 }
+            flags: vst3.PARAM_FLAG_AUTOMATABLE
+        }
+        vst3.ParamSpec {
+            id: PARAM_LINK
+            name: "Link"
+            short_name: "Link"
+            units: ""
+            kind: .Toggle { default: false }
+            flags: vst3.PARAM_FLAG_AUTOMATABLE
+        }
+        vst3.ParamSpec {
+            id: PARAM_MODE
+            name: "Mode"
+            short_name: "Mode"
+            units: ""
+            kind: .Choice { labels: ["Transpose", "Quantize", "Robot"], default: MODE_TRANSPOSE }
+            flags: vst3.PARAM_FLAG_AUTOMATABLE | vst3.PARAM_FLAG_LIST
+        }
+        vst3.ParamSpec {
+            id: PARAM_DRIVE
+            name: "Drive"
+            short_name: "Drive"
+            units: "%"
+            kind: .Float { min: 0.0, max: 100.0, default: 0.0, decimals: 0 }
+            flags: vst3.PARAM_FLAG_AUTOMATABLE
+        }
+        vst3.ParamSpec {
+            id: PARAM_MIX
+            name: "Mix"
+            short_name: "Mix"
+            units: "%"
+            kind: .Float { min: 0.0, max: 100.0, default: 100.0, decimals: 0 }
+            flags: vst3.PARAM_FLAG_AUTOMATABLE
+        }
+        vst3.ParamSpec {
+            id: PARAM_BYPASS
+            name: "Bypass"
+            short_name: "Bypass"
+            units: ""
+            kind: .Toggle { default: false }
+            flags: vst3.PARAM_FLAG_AUTOMATABLE | vst3.PARAM_FLAG_BYPASS
+        }
+    ]
+}

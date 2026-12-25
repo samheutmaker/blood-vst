@@ -1,0 +1,223 @@
+/// Complete real-time LittleBloodBoy DSP engine implementing `vst3.Plugin`.
+/// Signal flow:
+///   Input (L/R)
+///     ├──► [Latency-Compensated Dry Delay Line (2048 samples)] ───────────────────────┐
+///     └──► [Mono-Summed YIN PitchTracker] ──► target_pitch_ratio                      │
+///                                                   │                                 ▼
+///          [Dual-Mono STFT Phase Vocoder + Cepstral Formant] ──► [2x TapeSaturator] ──► [Mix] ──► Out
+namespace alterboy_dsp
+
+pub const ENGINE_LATENCY_SAMPLES: u32 = 2048
+
+/// Stereo fixed-delay ring buffer for exact dry/wet phase alignment (zero comb filtering).
+pub struct StereoDelay {
+    priv buf_l: Vec<f32>
+    priv buf_r: Vec<f32>
+    priv pos: u64
+    priv len: u64
+}
+
+pub fn StereoDelay.new(delay_samples: u64) -> StereoDelay {
+    let n = if delay_samples > 0 { delay_samples } else { 1 }
+    StereoDelay {
+        buf_l: Vec.filled(n, 0.0)
+        buf_r: Vec.filled(n, 0.0)
+        pos: 0
+        len: n
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn StereoDelay.reset(mut d: StereoDelay) {
+    for i in 0..d.len {
+        d.buf_l[i] = 0.0
+        d.buf_r[i] = 0.0
+    }
+    d.pos = 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn StereoDelay.step(mut d: StereoDelay, x_l: f32, x_r: f32) -> (f32, f32) {
+    let out_l = d.buf_l[d.pos]
+    let out_r = d.buf_r[d.pos]
+    d.buf_l[d.pos] = x_l
+    d.buf_r[d.pos] = x_r
+    d.pos += 1
+    if d.pos >= d.len {
+        d.pos = 0
+    }
+    (out_l, out_r)
+}
+
+/// Complete LittleBloodBoy vocal pitch / formant / drive processor.
+pub struct AlterBoyEngine {
+    priv sample_rate: f32
+    priv stft_l: StftChannel
+    priv stft_r: StftChannel
+    priv tracker: PitchTracker
+    priv dry_delay: StereoDelay
+    priv saturator: audio.TapeSaturator
+
+    // Smoothed parameter state (click-free automation)
+    priv sm_pitch_ratio: f32
+    priv sm_formant_ratio: f32
+    priv sm_drive: f32
+    priv sm_mix: f32
+    priv sm_bypass: f32
+    priv alpha_fast: f32
+    priv alpha_param: f32
+}
+
+pub fn AlterBoyEngine.new(sample_rate: f64) -> AlterBoyEngine {
+    let sr = if sample_rate > 8000.0 { sample_rate.to_f32() } else { 48000.0 }
+    let sat = audio.TapeSaturator.new()
+    sat.set_sample_rate(sr)
+    AlterBoyEngine {
+        sample_rate: sr
+        stft_l: StftChannel.new(sr)
+        stft_r: StftChannel.new(sr)
+        tracker: PitchTracker.new(sr)
+        dry_delay: StereoDelay.new(STFT_N)
+        saturator: sat
+        sm_pitch_ratio: 1.0
+        sm_formant_ratio: 1.0
+        sm_drive: 0.0
+        sm_mix: 1.0
+        sm_bypass: 0.0
+        alpha_fast: audio.tau_ms_coeff(3.0, sr)
+        alpha_param: audio.tau_ms_coeff(12.0, sr)
+    }
+}
+
+/// Updates sample rate & resets internal delay/STFT buffers (called on non-RT thread).
+pub fn AlterBoyEngine.prepare_engine(mut eng: AlterBoyEngine, setup: vst3.AudioSetup) -> u32 {
+    let sr = if setup.sample_rate > 8000.0 { setup.sample_rate.to_f32() } else { 48000.0 }
+    eng.sample_rate = sr
+    eng.stft_l.set_sample_rate(sr)
+    eng.stft_r.set_sample_rate(sr)
+    eng.tracker.set_sample_rate(sr)
+    eng.saturator.set_sample_rate(sr)
+    eng.alpha_fast = audio.tau_ms_coeff(3.0, sr)
+    eng.alpha_param = audio.tau_ms_coeff(12.0, sr)
+    eng.reset_engine()
+    ENGINE_LATENCY_SAMPLES
+}
+
+@budget(max_heap_allocs: 0)
+pub fn AlterBoyEngine.reset_engine(mut eng: AlterBoyEngine) {
+    eng.stft_l.reset()
+    eng.stft_r.reset()
+    eng.tracker.reset()
+    eng.dry_delay.reset()
+    eng.sm_pitch_ratio = 1.0
+    eng.sm_formant_ratio = 1.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn AlterBoyEngine.handle_midi_event(mut eng: AlterBoyEngine, ev: vst3.MidiEvent) {
+    eng.tracker.on_midi(ev)
+}
+
+/// Real-time audio processing callback for stereo (or mono-mirrored) blocks.
+/// Strictly `needs {}`, `fails {}`, zero heap allocations, safe for in-place buffers.
+@budget(max_heap_allocs: 0)
+pub fn AlterBoyEngine.process_block(
+    mut eng: AlterBoyEngine,
+    in_l: [f32],
+    in_r: [f32],
+    mut out_l: [f32],
+    mut out_r: [f32],
+    store: vst3.ParamStore,
+) {
+    let n = out_l.len()
+    if n == 0 || in_l.len() < n || out_r.len() < n { return }
+    let has_r = in_r.len() >= n
+
+    // Read atomic parameters once per block
+    let pitch_norm = store.get_normalized_f32(PARAM_PITCH.to_u64())
+    let formant_norm = store.get_normalized_f32(PARAM_FORMANT.to_u64())
+    let link_on = store.get_normalized_f32(PARAM_LINK.to_u64()) >= 0.5
+    let mode_norm = store.get_normalized_f32(PARAM_MODE.to_u64())
+    let drive_target = store.get_normalized_f32(PARAM_DRIVE.to_u64())
+    let mix_target = store.get_normalized_f32(PARAM_MIX.to_u64())
+    let bypass_target: f32 = if store.get_normalized_f32(PARAM_BYPASS.to_u64()) >= 0.5 { 1.0 } else { 0.0 }
+
+    let pitch_st = -12.0 + pitch_norm * 24.0
+    let formant_st = -12.0 + formant_norm * 24.0
+    let mode: u32 = if mode_norm < 0.25 {
+        MODE_TRANSPOSE
+    } else if mode_norm < 0.75 {
+        MODE_QUANTIZE
+    } else {
+        MODE_ROBOT
+    }
+    let robot_mode = mode == MODE_ROBOT
+    let pitch_alpha = if mode == MODE_TRANSPOSE { eng.alpha_param } else { eng.alpha_fast }
+
+    for i in 0..n {
+        let xl = in_l[i]
+        let xr = if has_r { in_r[i] } else { xl }
+
+        // Feed mono-summed signal into zero-alloc YIN tracker
+        let mono = 0.5 * (xl + xr)
+        eng.tracker.push_sample(mono)
+
+        // Compute target pitch & formant ratios and smooth them
+        let target_pr = eng.tracker.target_pitch_ratio(mode, pitch_st)
+        let target_fr = if link_on {
+            target_pr
+        } else {
+            std.f32.exp2(formant_st / 12.0)
+        }
+
+        eng.sm_pitch_ratio = eng.sm_pitch_ratio + pitch_alpha * (target_pr - eng.sm_pitch_ratio)
+        eng.sm_formant_ratio = eng.sm_formant_ratio + eng.alpha_param * (target_fr - eng.sm_formant_ratio)
+        eng.sm_drive = eng.sm_drive + eng.alpha_param * (drive_target - eng.sm_drive)
+        eng.sm_mix = eng.sm_mix + eng.alpha_param * (mix_target - eng.sm_mix)
+        eng.sm_bypass = eng.sm_bypass + eng.alpha_fast * (bypass_target - eng.sm_bypass)
+
+        // Latency-compensated dry path
+        let (dry_l, dry_r) = eng.dry_delay.step(xl, xr)
+
+        // Dual-mono STFT phase vocoder + cepstral formant shifter
+        let voc_l = eng.stft_l.step(xl, eng.sm_pitch_ratio, eng.sm_formant_ratio, robot_mode)
+        let voc_r = eng.stft_r.step(xr, eng.sm_pitch_ratio, eng.sm_formant_ratio, robot_mode)
+
+        // 2x oversampled asymmetric tube/tape drive (skipped cleanly when drive == 0)
+        let (wet_l, wet_r) = if eng.sm_drive > 0.001 {
+            let grit = eng.sm_drive * 0.92
+            let warm = 0.35 + eng.sm_drive * 0.55
+            eng.saturator.step(voc_l, voc_r, grit, warm)
+        } else {
+            (voc_l, voc_r)
+        }
+
+        // Dry/wet mix + smooth bypass crossfade
+        let m = eng.sm_mix
+        let mixed_l = dry_l + m * (wet_l - dry_l)
+        let mixed_r = dry_r + m * (wet_r - dry_r)
+
+        let bp = eng.sm_bypass
+        out_l[i] = audio.denorm_guard(mixed_l + bp * (dry_l - mixed_l))
+        out_r[i] = audio.denorm_guard(mixed_r + bp * (dry_r - mixed_r))
+    }
+}
+
+impl vst3.Plugin for AlterBoyEngine {
+    fn plugin_meta(p: AlterBoyEngine) -> vst3.PluginMeta { plugin_meta() }
+    fn param_specs(p: AlterBoyEngine) -> Vec<vst3.ParamSpec> { param_specs() }
+    fn prepare(mut p: AlterBoyEngine, setup: vst3.AudioSetup) -> u32 { p.prepare_engine(setup) }
+    fn reset(mut p: AlterBoyEngine) { p.reset_engine() }
+    fn latency_samples(p: AlterBoyEngine) -> u32 { ENGINE_LATENCY_SAMPLES }
+    fn handle_midi(mut p: AlterBoyEngine, ev: vst3.MidiEvent) { p.handle_midi_event(ev) }
+    fn process_stereo(
+        mut p: AlterBoyEngine,
+        in_l: [f32],
+        in_r: [f32],
+        mut out_l: [f32],
+        mut out_r: [f32],
+        store: vst3.ParamStore,
+    ) {
+        p.process_block(in_l, in_r, mut out_l, mut out_r, store)
+    }
+}

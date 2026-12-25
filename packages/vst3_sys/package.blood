@@ -1,0 +1,12 @@
+Package {
+    name: "vst3_sys"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "vst3_host_*",
+        ]
+        common: Link {
+            c_sources: ["c_shim/vst3_host_trampolines.c"]
+        }
+    }
+}

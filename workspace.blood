@@ -1,0 +1,8 @@
+Workspace {
+    members: [
+        "packages/vst3_sys",
+        "packages/vst3",
+        "examples/little-blood-boy/dsp",
+        "examples/little-blood-boy/plugin",
+    ]
+}

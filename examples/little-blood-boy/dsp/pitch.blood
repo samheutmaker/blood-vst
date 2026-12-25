@@ -1,0 +1,162 @@
+/// Real-time YIN pitch tracker + Quantize / Robot / MIDI pitch-ratio solver.
+/// Reuses Blood's first-party zero-allocation `audio.YinDetector`.
+namespace alterboy_dsp
+
+pub const YIN_WINDOW: u64 = 1024
+pub const YIN_MIN_HZ: f32 = 65.0   // ~C2 (low vocal baritone)
+pub const YIN_MAX_HZ: f32 = 1050.0 // ~C6 (high soprano)
+
+/// Tracks monophonic vocal pitch and computes target pitch-shift ratios for
+/// `Transpose`, `Quantize`, and `Robot` modes (with optional MIDI note override).
+pub struct PitchTracker {
+    priv sample_rate: f32
+    priv yin: audio.YinDetector
+    priv ring: Vec<f32>
+    priv linear_buf: Vec<f32>
+    priv write_pos: u64
+    priv hop_counter: u64
+    priv span: u64
+    priv detected_hz: f32
+    priv voiced: bool
+    priv held_midi_note: i32 // -1 = no MIDI note held
+    priv last_ratio: f32
+}
+
+pub fn PitchTracker.new(sample_rate: f32) -> PitchTracker {
+    let sr = if sample_rate > 8000.0 { sample_rate } else { 48000.0 }
+    let yin = audio.YinDetector.new(sr.to_u32(), YIN_MIN_HZ, YIN_MAX_HZ, YIN_WINDOW)
+    let span = yin.span()
+    PitchTracker {
+        sample_rate: sr
+        yin
+        ring: Vec.filled(span, 0.0)
+        linear_buf: Vec.filled(span, 0.0)
+        write_pos: 0
+        hop_counter: 0
+        span
+        detected_hz: 261.6256 // C4 fallback
+        voiced: false
+        held_midi_note: -1
+        last_ratio: 1.0
+    }
+}
+
+pub fn PitchTracker.set_sample_rate(mut pt: PitchTracker, sample_rate: f32) {
+    let sr = if sample_rate > 8000.0 { sample_rate } else { 48000.0 }
+    pt.sample_rate = sr
+    pt.yin = audio.YinDetector.new(sr.to_u32(), YIN_MIN_HZ, YIN_MAX_HZ, YIN_WINDOW)
+    pt.span = pt.yin.span()
+    pt.ring = Vec.filled(pt.span, 0.0)
+    pt.linear_buf = Vec.filled(pt.span, 0.0)
+    pt.write_pos = 0
+    pt.hop_counter = 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PitchTracker.reset(mut pt: PitchTracker) {
+    for i in 0..pt.span {
+        pt.ring[i] = 0.0
+        pt.linear_buf[i] = 0.0
+    }
+    pt.write_pos = 0
+    pt.hop_counter = 0
+    pt.voiced = false
+    pt.held_midi_note = -1
+    pt.last_ratio = 1.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PitchTracker.on_midi(mut pt: PitchTracker, ev: vst3.MidiEvent) {
+    match ev {
+        .NoteOn { note, velocity, .. } => {
+            if velocity > 0.0 {
+                pt.held_midi_note = note.to_i32()
+            } else if pt.held_midi_note == note.to_i32() {
+                pt.held_midi_note = -1
+            }
+        }
+        .NoteOff { note, .. } => {
+            if pt.held_midi_note == note.to_i32() {
+                pt.held_midi_note = -1
+            }
+        }
+    }
+}
+
+/// Feeds one mono-summed input sample and runs YIN once every `STFT_HOP` samples.
+/// Strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn PitchTracker.push_sample(mut pt: PitchTracker, mono_x: f32) {
+    let n = pt.span
+    if n == 0 { return }
+    pt.ring[pt.write_pos] = mono_x
+    pt.write_pos += 1
+    if pt.write_pos >= n {
+        pt.write_pos = 0
+    }
+    pt.hop_counter += 1
+    if pt.hop_counter >= STFT_HOP {
+        pt.hop_counter = 0
+        // Linearize ring oldest -> newest into pre-allocated scratch buffer
+        let tail = n - pt.write_pos
+        for i in 0..tail {
+            pt.linear_buf[i] = pt.ring[pt.write_pos + i]
+        }
+        for i in 0..pt.write_pos {
+            pt.linear_buf[tail + i] = pt.ring[i]
+        }
+        let reading = pt.yin.detect(pt.linear_buf)
+        if reading is .Some(r) {
+            if r.hz >= YIN_MIN_HZ && r.hz <= YIN_MAX_HZ && r.clarity >= 0.65 {
+                pt.detected_hz = r.hz
+                pt.voiced = true
+            } else {
+                pt.voiced = false
+            }
+        } else {
+            pt.voiced = false
+        }
+    }
+}
+
+/// Computes the instantaneous target pitch ratio for the selected mode and pitch knob.
+@budget(max_heap_allocs: 0)
+pub fn PitchTracker.target_pitch_ratio(mut pt: PitchTracker, mode: u32, pitch_st: f32) -> f32 {
+    // Optional MIDI transpose offset relative to C3 (MIDI 48) in Transpose/Quantize,
+    // or absolute target note in Robot mode!
+    let ratio: f32 = if mode == MODE_TRANSPOSE {
+        let midi_offset = if pt.held_midi_note >= 0 { (pt.held_midi_note - 48).to_f32() } else { 0.0 }
+        std.f32.exp2((pitch_st + midi_offset) / 12.0)
+    } else if mode == MODE_QUANTIZE {
+        if pt.voiced && pt.detected_hz > 20.0 {
+            let midi_f = 69.0 + 12.0 * std.f32.log2(pt.detected_hz / 440.0)
+            let midi_offset = if pt.held_midi_note >= 0 { (pt.held_midi_note - 48).to_f32() } else { 0.0 }
+            let target_midi = std.f32.round(midi_f) + pitch_st + midi_offset
+            let target_hz = audio.midi_to_hz(target_midi)
+            target_hz / pt.detected_hz
+        } else {
+            pt.last_ratio
+        }
+    } else {
+        // MODE_ROBOT: lock pitch to C4 (60) + pitch_st, or active MIDI note!
+        let target_midi = if pt.held_midi_note >= 0 {
+            pt.held_midi_note.to_f32()
+        } else {
+            60.0 + pitch_st
+        }
+        let target_hz = audio.midi_to_hz(target_midi)
+        if pt.voiced && pt.detected_hz > 20.0 {
+            target_hz / pt.detected_hz
+        } else {
+            pt.last_ratio
+        }
+    }
+    let clamped = audio.clamp_f32(ratio, 0.25, 4.0)
+    pt.last_ratio = clamped
+    clamped
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PitchTracker.detected_hz(pt: PitchTracker) -> f32 {
+    pt.detected_hz
+}

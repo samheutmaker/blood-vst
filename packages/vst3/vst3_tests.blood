@@ -1,0 +1,80 @@
+namespace vst3
+
+test "float param normalized <-> plain & formatting" {
+    let pitch = ParamSpec {
+        id: 0
+        name: "Pitch"
+        short_name: "Pitch"
+        units: "st"
+        kind: .Float { min: -12.0, max: 12.0, default: 0.0, decimals: 1 }
+    }
+    assert(pitch.step_count() == 0)
+    assert(std.f64.round(pitch.default_normalized() * 1000.0) == 500.0)
+    assert(pitch.normalized_to_plain(0.0) == -12.0)
+    assert(pitch.normalized_to_plain(0.5) == 0.0)
+    assert(pitch.normalized_to_plain(1.0) == 12.0)
+    assert(pitch.format_normalized(0.5) == "0.0 st")
+    assert(pitch.format_normalized(0.0) == "-12.0 st")
+    let parsed = pitch.parse_to_normalized("6.0 st")
+    assert(parsed is .Some(v) && std.f64.round(v * 1000.0) == 750.0)
+}
+
+test "choice and toggle param behavior" {
+    let mode = ParamSpec {
+        id: 3
+        name: "Mode"
+        short_name: "Mode"
+        units: ""
+        kind: .Choice { labels: ["Transpose", "Quantize", "Robot"], default: 0 }
+        flags: PARAM_FLAG_AUTOMATABLE | PARAM_FLAG_LIST
+    }
+    assert(mode.step_count() == 2)
+    assert(mode.format_normalized(0.0) == "Transpose")
+    assert(mode.format_normalized(0.5) == "Quantize")
+    assert(mode.format_normalized(1.0) == "Robot")
+    assert(mode.parse_to_normalized("Robot") is .Some(v) && v == 1.0)
+
+    let link = ParamSpec {
+        id: 2
+        name: "Link"
+        short_name: "Link"
+        units: ""
+        kind: .Toggle { default: false }
+    }
+    assert(link.step_count() == 1)
+    assert(link.format_normalized(0.0) == "Off")
+    assert(link.format_normalized(1.0) == "On")
+}
+
+test "lock-free param store zero-alloc reads and writes" {
+    let specs = [
+        ParamSpec { id: 0, name: "A", short_name: "A", units: "", kind: .Float { min: 0.0, max: 1.0, default: 0.25, decimals: 2 } }
+        ParamSpec { id: 1, name: "B", short_name: "B", units: "", kind: .Toggle { default: true } }
+    ]
+    let store = ParamStore.from_specs(specs)
+    assert(store.len() == 2)
+    assert(store.get_normalized(0) > 0.24 && store.get_normalized(0) < 0.26)
+    assert(store.get_normalized(1) == 1.0)
+    store.set_normalized(0, 0.75)
+    assert(store.get_normalized(0) > 0.74 && store.get_normalized(0) < 0.76)
+    store.set_normalized(0, 5.0)
+    assert(store.get_normalized(0) == 1.0)
+}
+
+test "binary state encode and decode round-trip" {
+    let saved = [
+        SavedParam { id: 0, normalized: 0.5 }
+        SavedParam { id: 1, normalized: 0.75 }
+        SavedParam { id: 4, normalized: 0.125 }
+    ]
+    let bytes = encode_state(saved)
+    let decoded = try { decode_state(bytes)? } catch {
+        StateError.Truncated => []
+        StateError.BadMagic => []
+        StateError.UnsupportedVersion { .. } => []
+    }
+    assert(decoded.len() == 3)
+    assert(decoded[0].id == 0 && decoded[0].normalized == 0.5)
+    assert(decoded[1].id == 1 && decoded[1].normalized == 0.75)
+    assert(decoded[2].id == 4 && decoded[2].normalized == 0.125)
+}

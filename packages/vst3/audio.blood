@@ -1,0 +1,52 @@
+/// Safe pure-Blood audio, MIDI, transport, and metadata types for VST3/AU plugins.
+namespace vst3
+
+/// Static plugin metadata used by VST3 `IPluginFactory3` and AUv2 `Info.plist`.
+pub struct PluginMeta {
+    pub vendor: str
+    pub url: str
+    pub email: str
+    pub name: str
+    pub version: str
+    pub sdk_version: str = "VST 3.7.11"
+    pub sub_categories: str = "Fx"
+    pub class_uid: [u8; 16]
+}
+
+/// Audio bus topology configuration.
+@derive(Copy, Eq)
+pub enum BusLayout {
+    Mono
+    Stereo
+}
+
+/// Real-time MIDI note event delivered during `process()`.
+@derive(Copy, Eq)
+pub enum MidiEvent {
+    NoteOn { sample_offset: u32, channel: u8, note: u8, velocity: f32 }
+    NoteOff { sample_offset: u32, channel: u8, note: u8, velocity: f32 }
+}
+
+/// Sample-accurate parameter automation point delivered during `process()`.
+@derive(Copy)
+pub struct ParamChange {
+    pub param_id: u32
+    pub sample_offset: u32
+    pub normalized_value: f64
+}
+
+/// Host transport snapshot for the current audio block.
+@derive(Copy)
+pub struct Transport {
+    pub playing: bool = false
+    pub tempo_bpm: f64 = 120.0
+    pub sample_rate: f64 = 48000.0
+}
+
+/// Processing setup passed to `prepare()`.
+@derive(Copy)
+pub struct AudioSetup {
+    pub sample_rate: f64
+    pub max_block_size: u32
+    pub channels: u32
+}

@@ -1,0 +1,246 @@
+namespace alterboy_dsp
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn rt_process_gate(
+    mut eng: AlterBoyEngine,
+    in_l: [f32],
+    in_r: [f32],
+    mut out_l: [f32],
+    mut out_r: [f32],
+    store: vst3.ParamStore,
+) {
+    eng.process_block(in_l, in_r, mut out_l, mut out_r, store)
+}
+
+/// Estimates dominant frequency of a mono slice using zero-crossing rate (for pure sine verification).
+priv fn estimate_sine_hz(samples: [f32], sample_rate: f32) -> f32 {
+    let crossings: u64 = 0
+    for i in 1..samples.len() {
+        if samples[i - 1] <= 0.0 && samples[i] > 0.0 {
+            crossings += 1
+        }
+    }
+    crossings.to_f32() * sample_rate / samples.len().to_f32()
+}
+
+test "rt zero-allocation and zero-copy budget gate" {
+    let sr = 48000.0
+    let eng = AlterBoyEngine.new(sr)
+    let store = vst3.ParamStore.from_specs(param_specs())
+    // Exercise pitch + formant + drive + quantize all active
+    store.set_normalized(PARAM_PITCH.to_u64(), 0.75)    // +6 st
+    store.set_normalized(PARAM_FORMANT.to_u64(), 0.35)  // -3.6 st
+    store.set_normalized(PARAM_MODE.to_u64(), 0.5)      // Quantize
+    store.set_normalized(PARAM_DRIVE.to_u64(), 0.6)     // 60% drive
+    store.set_normalized(PARAM_MIX.to_u64(), 0.8)       // 80% wet
+
+    let block = 256u64
+    let in_l: Vec<f32> = Vec.filled(block, 0.0)
+    let in_r: Vec<f32> = Vec.filled(block, 0.0)
+    let out_l: Vec<f32> = Vec.filled(block, 0.0)
+    let out_r: Vec<f32> = Vec.filled(block, 0.0)
+
+    // Render 16 blocks (4096 samples = 8 STFT hops + 8 YIN detections) under hard zero-alloc gate!
+    for b in 0..16u64 {
+        for i in 0..block {
+            let t = (b * block + i).to_f32() / 48000.0
+            let s = 0.5 * std.f32.sin(std.f32.TAU * 220.0 * t)
+            in_l[i] = s
+            in_r[i] = s
+        }
+        rt_process_gate(mut eng, in_l, in_r, mut out_l, mut out_r, store)
+    }
+
+    // Verify finite non-zero output
+    let peak: f32 = 0.0
+    for i in 0..block {
+        assert(std.f32.is_finite(out_l[i]))
+        assert(std.f32.is_finite(out_r[i]))
+        let a = if out_l[i] < 0.0 { -out_l[i] } else { out_l[i] }
+        if a > peak { peak = a }
+    }
+    assert(peak > 0.05)
+}
+
+test "transpose +12 semitones doubles 220 Hz sine to ~440 Hz" {
+    let sr = 48000.0
+    let eng = AlterBoyEngine.new(sr)
+    let store = vst3.ParamStore.from_specs(param_specs())
+    store.set_normalized(PARAM_PITCH.to_u64(), 1.0) // +12 st
+    store.set_normalized(PARAM_LINK.to_u64(), 1.0)  // Link ON (clean octave shift)
+    store.set_normalized(PARAM_MIX.to_u64(), 1.0)
+
+    let total = 16384u64
+    let in_l: Vec<f32> = Vec.filled(total, 0.0)
+    let in_r: Vec<f32> = Vec.filled(total, 0.0)
+    let out_l: Vec<f32> = Vec.filled(total, 0.0)
+    let out_r: Vec<f32> = Vec.filled(total, 0.0)
+
+    for i in 0..total {
+        let s = 0.5 * std.f32.sin(std.f32.TAU * 220.0 * i.to_f32() / 48000.0)
+        in_l[i] = s
+        in_r[i] = s
+    }
+    eng.process_block(in_l, in_r, mut out_l, mut out_r, store)
+
+    // Measure frequency on steady-state tail (after 2048-sample latency + smoother settle)
+    let tail = out_l.slice(6144, total)
+    let hz = estimate_sine_hz(tail, 48000.0)
+    assert(hz > 415.0 && hz < 465.0)
+}
+
+test "robot mode locks 220 Hz input to C4 (~261.6 Hz) or MIDI note A4 (440 Hz)" {
+    let sr = 48000.0
+    let eng = AlterBoyEngine.new(sr)
+    let store = vst3.ParamStore.from_specs(param_specs())
+    store.set_normalized(PARAM_MODE.to_u64(), 1.0) // Robot
+    store.set_normalized(PARAM_LINK.to_u64(), 1.0)
+    store.set_normalized(PARAM_MIX.to_u64(), 1.0)
+
+    // Send MIDI NoteOn A4 (note 69 = 440 Hz)
+    eng.handle_midi_event(.NoteOn { sample_offset: 0, channel: 0, note: 69, velocity: 0.9 })
+
+    let total = 16384u64
+    let in_l: Vec<f32> = Vec.filled(total, 0.0)
+    let in_r: Vec<f32> = Vec.filled(total, 0.0)
+    let out_l: Vec<f32> = Vec.filled(total, 0.0)
+    let out_r: Vec<f32> = Vec.filled(total, 0.0)
+    for i in 0..total {
+        let s = 0.5 * std.f32.sin(std.f32.TAU * 220.0 * i.to_f32() / 48000.0)
+        in_l[i] = s
+        in_r[i] = s
+    }
+    eng.process_block(in_l, in_r, mut out_l, mut out_r, store)
+
+    let tail = out_l.slice(8192, total)
+    let hz = estimate_sine_hz(tail, 48000.0)
+    assert(hz > 410.0 && hz < 470.0)
+}
+
+test "unity pass-through and dry/wet alignment have no phase cancellation" {
+    let sr = 48000.0
+    let eng = AlterBoyEngine.new(sr)
+    let store = vst3.ParamStore.from_specs(param_specs())
+    store.set_normalized(PARAM_MIX.to_u64(), 0.5) // 50% dry + 50% wet
+
+    let total = 8192u64
+    let in_l: Vec<f32> = Vec.filled(total, 0.0)
+    let in_r: Vec<f32> = Vec.filled(total, 0.0)
+    let out_l: Vec<f32> = Vec.filled(total, 0.0)
+    let out_r: Vec<f32> = Vec.filled(total, 0.0)
+    for i in 0..total {
+        let s = 0.5 * std.f32.sin(std.f32.TAU * 440.0 * i.to_f32() / 48000.0)
+        in_l[i] = s
+        in_r[i] = s
+    }
+    eng.process_block(in_l, in_r, mut out_l, mut out_r, store)
+
+    // Steady-state peak should remain ~0.5 (proving dry delay matches STFT latency!)
+    let peak: f32 = 0.0
+    for i in 4096..total {
+        let a = if out_l[i] < 0.0 { -out_l[i] } else { out_l[i] }
+        if a > peak { peak = a }
+    }
+    assert(peak > 0.45 && peak < 0.55)
+}
+test "quantize mode snaps detuned 428 Hz sine toward A4 (440 Hz)" {
+    let sr = 48000.0
+    let eng = AlterBoyEngine.new(sr)
+    let store = vst3.ParamStore.from_specs(param_specs())
+    store.set_normalized(PARAM_MODE.to_u64(), 0.5) // Quantize
+    store.set_normalized(PARAM_LINK.to_u64(), 1.0)
+    store.set_normalized(PARAM_MIX.to_u64(), 1.0)
+
+    let total = 16384u64
+    let in_l: Vec<f32> = Vec.filled(total, 0.0)
+    let in_r: Vec<f32> = Vec.filled(total, 0.0)
+    let out_l: Vec<f32> = Vec.filled(total, 0.0)
+    let out_r: Vec<f32> = Vec.filled(total, 0.0)
+    for i in 0..total {
+        let s = 0.5 * std.f32.sin(std.f32.TAU * 428.0 * i.to_f32() / 48000.0)
+        in_l[i] = s
+        in_r[i] = s
+    }
+    eng.process_block(in_l, in_r, mut out_l, mut out_r, store)
+
+    let tail = out_l.slice(8192, total)
+    let hz = estimate_sine_hz(tail, 48000.0)
+    // Snaps 428 Hz (~-48 cents from A4) UP toward 440 Hz
+    assert(hz > 433.0 && hz < 450.0)
+}
+
+test "formant shift warps spectral brightness independently of pitch" {
+    let sr = 48000.0
+    let total = 12288u64
+    // Rich harmonic vocal-like source (200 Hz fundamental + harmonics 1..10)
+    let src: Vec<f32> = Vec.filled(total, 0.0)
+    for i in 0..total {
+        let t = i.to_f32() / 48000.0
+        let v: f32 = 0.0
+        for h in 1..11u64 {
+            let hf = h.to_f32()
+            v += (0.25 / hf) * std.f32.sin(std.f32.TAU * 200.0 * hf * t)
+        }
+        src[i] = v
+    }
+
+    let eng_dn = AlterBoyEngine.new(sr)
+    let store_dn = vst3.ParamStore.from_specs(param_specs())
+    store_dn.set_normalized(PARAM_FORMANT.to_u64(), 0.1) // Formant down (-9.6 st)
+    let out_dn_l: Vec<f32> = Vec.filled(total, 0.0)
+    let out_dn_r: Vec<f32> = Vec.filled(total, 0.0)
+    eng_dn.process_block(src, src, mut out_dn_l, mut out_dn_r, store_dn)
+
+    let eng_up = AlterBoyEngine.new(sr)
+    let store_up = vst3.ParamStore.from_specs(param_specs())
+    store_up.set_normalized(PARAM_FORMANT.to_u64(), 0.9) // Formant up (+9.6 st)
+    let out_up_l: Vec<f32> = Vec.filled(total, 0.0)
+    let out_up_r: Vec<f32> = Vec.filled(total, 0.0)
+    eng_up.process_block(src, src, mut out_up_l, mut out_up_r, store_up)
+
+    // Compare high-frequency energy proxy (mean |x[i] - x[i-1]| / mean |x[i]|)
+    let diff_dn: f64 = 0.0
+    let mag_dn: f64 = 0.0
+    let diff_up: f64 = 0.0
+    let mag_up: f64 = 0.0
+    for i in 4097..total {
+        let dd = out_dn_l[i] - out_dn_l[i - 1]
+        let du = out_up_l[i] - out_up_l[i - 1]
+        diff_dn += (if dd < 0.0 { -dd } else { dd }).to_f64()
+        mag_dn += (if out_dn_l[i] < 0.0 { -out_dn_l[i] } else { out_dn_l[i] }).to_f64()
+        diff_up += (if du < 0.0 { -du } else { du }).to_f64()
+        mag_up += (if out_up_l[i] < 0.0 { -out_up_l[i] } else { out_up_l[i] }).to_f64()
+    }
+    let bright_dn = diff_dn / (mag_dn + 1.0e-9)
+    let bright_up = diff_up / (mag_up + 1.0e-9)
+    assert(bright_up > bright_dn * 1.15)
+}
+
+test "tube drive introduces harmonic saturation over clean pass" {
+    let sr = 48000.0
+    let total = 8192u64
+    let src: Vec<f32> = Vec.filled(total, 0.0)
+    for i in 0..total {
+        src[i] = 0.8 * std.f32.sin(std.f32.TAU * 300.0 * i.to_f32() / 48000.0)
+    }
+
+    let eng_clean = AlterBoyEngine.new(sr)
+    let store_clean = vst3.ParamStore.from_specs(param_specs())
+    let clean_l: Vec<f32> = Vec.filled(total, 0.0)
+    let clean_r: Vec<f32> = Vec.filled(total, 0.0)
+    eng_clean.process_block(src, src, mut clean_l, mut clean_r, store_clean)
+
+    let eng_hot = AlterBoyEngine.new(sr)
+    let store_hot = vst3.ParamStore.from_specs(param_specs())
+    store_hot.set_normalized(PARAM_DRIVE.to_u64(), 0.9) // 90% drive
+    let hot_l: Vec<f32> = Vec.filled(total, 0.0)
+    let hot_r: Vec<f32> = Vec.filled(total, 0.0)
+    eng_hot.process_block(src, src, mut hot_l, mut hot_r, store_hot)
+
+    let delta: f64 = 0.0
+    for i in 4096..total {
+        let d = hot_l[i] - clean_l[i]
+        delta += (d * d).to_f64()
+    }
+    assert(delta > 1.0)
+}

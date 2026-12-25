@@ -1,0 +1,81 @@
+/// Deterministic versioned binary state persistence for VST3 `IBStream` & AUv2 `ClassInfo`.
+/// Wire format (little-endian):
+///   magic:   4 bytes  "BVST"
+///   version: u32      (currently 1)
+///   count:   u32      number of parameter entries
+///   entries: count * (id: u32, norm_bits: u64)
+namespace vst3
+
+pub const STATE_MAGIC_0: u8 = 66 // 'B'
+pub const STATE_MAGIC_1: u8 = 86 // 'V'
+pub const STATE_MAGIC_2: u8 = 83 // 'S'
+pub const STATE_MAGIC_3: u8 = 84 // 'T'
+pub const STATE_VERSION: u32 = 1
+
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    Truncated
+    BadMagic
+    UnsupportedVersion { found: u32 }
+}
+
+@derive(Copy)
+pub struct SavedParam {
+    pub id: u32
+    pub normalized: f64
+}
+
+/// Encodes parameter `(id, normalized)` pairs into a deterministic little-endian byte buffer.
+pub fn encode_state(entries: [SavedParam]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12 + entries.len() * 12)
+    b.push_byte(STATE_MAGIC_0)
+    b.push_byte(STATE_MAGIC_1)
+    b.push_byte(STATE_MAGIC_2)
+    b.push_byte(STATE_MAGIC_3)
+    b.push_u32_le(STATE_VERSION)
+    b.push_u32_le(entries.len().to_u32())
+    for i in 0..entries.len() {
+        b.push_u32_le(entries[i].id)
+        b.push_u64_le(std.f64.to_bits(clamp01(entries[i].normalized)))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn read_u32_le(data: [u8], offset: u64) -> u32 {
+    data[offset].to_u32()
+        | (data[offset + 1].to_u32() << 8)
+        | (data[offset + 2].to_u32() << 16)
+        | (data[offset + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(data: [u8], offset: u64) -> u64 {
+    let lo = read_u32_le(data, offset).to_u64()
+    let hi = read_u32_le(data, offset + 4).to_u64()
+    lo | (hi << 32)
+}
+
+/// Decodes parameter `(id, normalized)` pairs from a previously encoded state blob.
+pub fn decode_state(data: [u8]) -> Vec<SavedParam> fails { StateError } {
+    if data.len() < 12 { fail .Truncated }
+    if data[0] != STATE_MAGIC_0 || data[1] != STATE_MAGIC_1 || data[2] != STATE_MAGIC_2 || data[3] != STATE_MAGIC_3 {
+        fail .BadMagic
+    }
+    let ver = read_u32_le(data, 4)
+    if ver != STATE_VERSION {
+        fail .UnsupportedVersion { found: ver }
+    }
+    let count = read_u32_le(data, 8).to_u64()
+    let expected_len = 12 + count * 12
+    if data.len() < expected_len {
+        fail .Truncated
+    }
+    let out: Vec<SavedParam> = Vec.with_capacity(count)
+    for i in 0..count {
+        let base = 12 + i * 12
+        let id = read_u32_le(data, base)
+        let bits = read_u64_le(data, base + 4)
+        let val = clamp01(std.f64.from_bits(bits))
+        out.push(SavedParam { id, normalized: val })
+    }
+    out
+}

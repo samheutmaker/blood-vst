@@ -1,0 +1,205 @@
+/// Declarative parameter specification, normalized <-> plain mapping,
+/// and human-readable display formatting / parsing.
+namespace vst3
+
+pub const PARAM_FLAG_AUTOMATABLE: u32 = 1 << 0
+pub const PARAM_FLAG_READ_ONLY: u32 = 1 << 1
+pub const PARAM_FLAG_LIST: u32 = 1 << 3
+pub const PARAM_FLAG_HIDDEN: u32 = 1 << 4
+pub const PARAM_FLAG_BYPASS: u32 = 1 << 16
+
+/// Parameter value mapping kind.
+pub enum ParamKind {
+    /// Continuous floating-point range `[min, max]` with display precision `decimals`.
+    Float { min: f64, max: f64, default: f64, decimals: u32 }
+    /// Discrete list of named options (0 .. labels.len() - 1).
+    Choice { labels: Vec<str>, default: u32 }
+    /// Boolean toggle (`false` = 0.0, `true` = 1.0).
+    Toggle { default: bool }
+}
+
+/// Complete declarative description of one plugin parameter.
+pub struct ParamSpec {
+    pub id: u32
+    pub name: str
+    pub short_name: str
+    pub units: str
+    pub kind: ParamKind
+    pub flags: u32 = PARAM_FLAG_AUTOMATABLE
+}
+
+/// Clamps `x` into `[0.0, 1.0]`, replacing NaN with `0.0`.
+@budget(max_heap_allocs: 0)
+pub fn clamp01(x: f64) -> f64 {
+    if !std.f64.is_finite(x) { return 0.0 }
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+/// Returns the VST3 `stepCount` (`0` = continuous, `1` = toggle, `N-1` = N-choice list).
+pub fn ParamSpec.step_count(spec: ParamSpec) -> i32 {
+    match spec.kind {
+        .Float { .. } => 0
+        .Toggle { .. } => 1
+        .Choice { labels, .. } => {
+            if labels.len() <= 1 { 0 } else { (labels.len() - 1).to_i32() }
+        }
+    }
+}
+
+/// Returns the default normalized value in `[0.0, 1.0]`.
+pub fn ParamSpec.default_normalized(spec: ParamSpec) -> f64 {
+    match spec.kind {
+        .Float { min, max, default, .. } => {
+            let span = max - min
+            if span <= 0.0 { 0.0 } else { clamp01((default - min) / span) }
+        }
+        .Toggle { default } => if default { 1.0 } else { 0.0 }
+        .Choice { labels, default } => {
+            if labels.len() <= 1 { 0.0 } else { clamp01(default.to_f64() / (labels.len() - 1).to_f64()) }
+        }
+    }
+}
+
+/// Converts a normalized `[0.0, 1.0]` host value to a plain domain value.
+pub fn ParamSpec.normalized_to_plain(spec: ParamSpec, norm: f64) -> f64 {
+    let n = clamp01(norm)
+    match spec.kind {
+        .Float { min, max, .. } => min + n * (max - min)
+        .Toggle { .. } => if n >= 0.5 { 1.0 } else { 0.0 }
+        .Choice { labels, .. } => {
+            if labels.len() <= 1 {
+                0.0
+            } else {
+                let max_idx = (labels.len() - 1).to_f64()
+                std.f64.round(n * max_idx)
+            }
+        }
+    }
+}
+
+/// Converts a plain domain value to a normalized `[0.0, 1.0]` host value.
+pub fn ParamSpec.plain_to_normalized(spec: ParamSpec, plain: f64) -> f64 {
+    match spec.kind {
+        .Float { min, max, .. } => {
+            let span = max - min
+            if span <= 0.0 { 0.0 } else { clamp01((plain - min) / span) }
+        }
+        .Toggle { .. } => if plain >= 0.5 { 1.0 } else { 0.0 }
+        .Choice { labels, .. } => {
+            if labels.len() <= 1 {
+                0.0
+            } else {
+                clamp01(std.f64.round(plain) / (labels.len() - 1).to_f64())
+            }
+        }
+    }
+}
+
+/// Formats a fixed-point `f64` with `decimals` fractional digits (0..4).
+pub fn format_fixed(val: f64, decimals: u32) -> str {
+    let v = if !std.f64.is_finite(val) { 0.0 } else { val }
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scale = match decimals {
+        0 => 1.0
+        1 => 10.0
+        2 => 100.0
+        3 => 1000.0
+        _ => 10000.0
+    }
+    let scaled = std.f64.round(av * scale).to_u64()
+    let sc_u = scale.to_u64()
+    let whole = scaled / sc_u
+    let frac = scaled % sc_u
+    let out = ""
+    if neg && scaled > 0 {
+        out.push("-")
+    }
+    std.text.push_u64(mut out, whole)
+    if decimals > 0 {
+        out.push(".")
+        let frac_str = ""
+        std.text.push_u64(mut frac_str, frac)
+        let d = if decimals > 4 { 4u64 } else { decimals.to_u64() }
+        let pad = if frac_str.len() < d { d - frac_str.len() } else { 0 }
+        for _ in 0..pad {
+            out.push("0")
+        }
+        out.push(frac_str)
+    }
+    out
+}
+
+/// Formats a normalized parameter value as a host display string.
+pub fn ParamSpec.format_normalized(spec: ParamSpec, norm: f64) -> str {
+    let plain = spec.normalized_to_plain(norm)
+    match spec.kind {
+        .Float { decimals, .. } => {
+            let s = format_fixed(plain, decimals)
+            if !spec.units.is_empty() {
+                "$s ${spec.units}"
+            } else {
+                s
+            }
+        }
+        .Toggle { .. } => if plain >= 0.5 { "On" } else { "Off" }
+        .Choice { labels, .. } => {
+            let idx = plain.to_u64()
+            if idx < labels.len() { labels[idx].clone() } else { "" }
+        }
+    }
+}
+
+/// Parses a user-entered string back into a normalized `[0.0, 1.0]` value.
+pub fn ParamSpec.parse_to_normalized(spec: ParamSpec, text: str) -> Option<f64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    match spec.kind {
+        .Toggle { .. } => {
+            if trimmed == "1" || trimmed == "On" || trimmed == "on" || trimmed == "ON" || trimmed == "true" {
+                .Some(1.0)
+            } else if trimmed == "0" || trimmed == "Off" || trimmed == "off" || trimmed == "OFF" || trimmed == "false" {
+                .Some(0.0)
+            } else {
+                .None
+            }
+        }
+        .Choice { labels, .. } => {
+            for i in 0..labels.len() {
+                if labels[i] == trimmed {
+                    return .Some(spec.plain_to_normalized(i.to_f64()))
+                }
+            }
+            let parsed = try { std.num.parse_f64(trimmed)? } catch { std.Malformed { .. } => -1.0 }
+            if parsed >= 0.0 && parsed < labels.len().to_f64() {
+                .Some(spec.plain_to_normalized(parsed))
+            } else {
+                .None
+            }
+        }
+        .Float { .. } => {
+            // Strip optional trailing units token (e.g. "50.0 %" -> "50.0")
+            let parts = trimmed.split(" ")
+            let num_part = if parts.len() > 0 { parts[0].clone() } else { trimmed.clone() }
+            let ok = try {
+                let v = std.num.parse_f64(num_part)?
+                .Some(spec.plain_to_normalized(v))
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            ok
+        }
+    }
+}
+
+/// Returns the plain `[min, max]` range for Audio Unit parameter metadata.
+pub fn ParamSpec.plain_range(spec: ParamSpec) -> (f64, f64, f64) {
+    match spec.kind {
+        .Float { min, max, default, .. } => (min, max, default)
+        .Toggle { default } => (0.0, 1.0, if default { 1.0 } else { 0.0 })
+        .Choice { labels, default } => {
+            let max_v = if labels.len() <= 1 { 0.0 } else { (labels.len() - 1).to_f64() }
+            (0.0, max_v, default.to_f64())
+        }
+    }
+}

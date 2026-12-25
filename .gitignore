@@ -1,0 +1,8 @@
+.blood/
+build/
+.DS_Store
+*.a
+*.dylib
+*.o
+*.vst3/
+*.component/

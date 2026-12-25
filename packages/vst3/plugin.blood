@@ -1,0 +1,21 @@
+/// High-level safe pure-Blood Plugin trait for building reusable VST3 & AUv2 plugins.
+namespace vst3
+
+/// Trait implemented by any Blood audio plugin built on the `vst3` SDK.
+/// Keep `process_stereo` strictly effect-free (`needs {}`, `fails {}`) and zero-allocation.
+pub trait Plugin {
+    fn plugin_meta(p: Self) -> PluginMeta
+    fn param_specs(p: Self) -> Vec<ParamSpec>
+    fn prepare(mut p: Self, setup: AudioSetup) -> u32
+    fn reset(mut p: Self)
+    fn latency_samples(p: Self) -> u32
+    fn handle_midi(mut p: Self, ev: MidiEvent)
+    fn process_stereo(
+        mut p: Self,
+        in_l: [f32],
+        in_r: [f32],
+        mut out_l: [f32],
+        mut out_r: [f32],
+        store: ParamStore,
+    )
+}

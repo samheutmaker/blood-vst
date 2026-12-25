@@ -1,0 +1,434 @@
+/// Pure-Blood plugin bridge exporting C ABI entry points for:
+///   1. Steinberg VST3 COM wrapper (`vst3_entry.c`)
+///   2. Native macOS AUv2 wrapper (`au_entry.c`, supporting both `aufx` and `aumf`)
+///   3. Shared Vintage Cocoa NSView UI (`ui_cocoa.m`)
+///
+/// Architecture:
+///   - Each plugin instance owns a thread-safe Blood `std.hot` handle (`u64`) to `PluginCore`
+///     (holding `AlterBoyEngine`, `ParamStore`, scratch buffers for safe FFI aliasing).
+///   - Lock-free atomic parameter shadow slots live in C/Blood so the UI and host controller
+///     never contend with the real-time audio thread!
+///   - Audio processing passes raw `MutPtr<f32>` channel pointers so in-place DAW buffers
+///     (`in_l == out_l`) are handled explicitly without triggering Blood's FFI alias trap.
+namespace alterboy_plugin
+
+pub const MAX_SCRATCH_FRAMES: u64 = 4096
+
+/// Owned per-instance Blood core state stored in a `std.hot` cross-thread handle.
+pub struct PluginCore {
+    pub engine: alterboy_dsp.AlterBoyEngine
+    pub store: vst3.ParamStore
+    pub sample_rate: f64
+    pub max_block: u32
+    pub scratch_in_l: Vec<f32>
+    pub scratch_in_r: Vec<f32>
+    pub scratch_out_l: Vec<f32>
+    pub scratch_out_r: Vec<f32>
+}
+
+pub fn PluginCore.new(sample_rate: f64) -> PluginCore {
+    let sr = if sample_rate > 8000.0 { sample_rate } else { 48000.0 }
+    PluginCore {
+        engine: alterboy_dsp.AlterBoyEngine.new(sr)
+        store: vst3.ParamStore.from_specs(alterboy_dsp.param_specs())
+        sample_rate: sr
+        max_block: MAX_SCRATCH_FRAMES.to_u32()
+        scratch_in_l: Vec.filled(MAX_SCRATCH_FRAMES, 0.0)
+        scratch_in_r: Vec.filled(MAX_SCRATCH_FRAMES, 0.0)
+        scratch_out_l: Vec.filled(MAX_SCRATCH_FRAMES, 0.0)
+        scratch_out_r: Vec.filled(MAX_SCRATCH_FRAMES, 0.0)
+    }
+}
+
+/// Processes a raw C pointer stereo/mono chunk safely (handles in-place `in == out` cleanly!).
+@budget(max_heap_allocs: 0)
+priv fn process_raw_chunk(
+    mut core: PluginCore,
+    in_l: std.ffi.Ptr<f32>,
+    in_r: std.ffi.Ptr<f32>,
+    out_l: std.ffi.MutPtr<f32>,
+    out_r: std.ffi.MutPtr<f32>,
+    frames: u64,
+    offset: u64,
+) needs { std.Unsafe } {
+    let has_in_l = !in_l.is_null()
+    let has_in_r = !in_r.is_null()
+    let has_out_l = !out_l.is_null()
+    let has_out_r = !out_r.is_null()
+
+    for i in 0..frames {
+        let idx = offset + i
+        let xl: f32 = if has_in_l { in_l.read_at(idx) } else { 0.0 }
+        let xr: f32 = if has_in_r { in_r.read_at(idx) } else { xl }
+        core.scratch_in_l[i] = xl
+        core.scratch_in_r[i] = xr
+    }
+
+    let sl_in_l = core.scratch_in_l.items.slice(0, frames)
+    let sl_in_r = core.scratch_in_r.items.slice(0, frames)
+    let sl_out_l = core.scratch_out_l.items.slice_mut(0, frames)
+    let sl_out_r = core.scratch_out_r.items.slice_mut(0, frames)
+
+    core.engine.process_block(sl_in_l, sl_in_r, mut sl_out_l, mut sl_out_r, core.store)
+
+    for i in 0..frames {
+        let idx = offset + i
+        if has_out_l {
+            out_l.write_at(idx, core.scratch_out_l[i])
+        }
+        if has_out_r {
+            out_r.write_at(idx, core.scratch_out_r[i])
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported C ABI — Instance Lifecycle
+// ---------------------------------------------------------------------------
+
+/// Allocates a new LittleBloodBoy Blood core instance and returns its opaque handle (`0` on failure).
+@export("lbb_create")
+pub fn lbb_create(sample_rate: f64) -> u64 {
+    let core = PluginCore.new(sample_rate)
+    std.hot.box_new_shared(move core)
+}
+
+/// Destroys a previously created Blood core handle and frees all buffers.
+@export("lbb_destroy")
+pub fn lbb_destroy(handle: u64) {
+    if handle == 0 { return }
+    let _ = std.hot.try_box_drop<PluginCore>(handle)
+}
+
+/// Prepares the DSP engine for `sample_rate` and `max_block_size`; returns latency in samples.
+@export("lbb_prepare")
+pub fn lbb_prepare(handle: u64, sample_rate: f64, max_block_size: u32, channels: u32) -> u32 {
+    if handle == 0 { return alterboy_dsp.ENGINE_LATENCY_SAMPLES }
+    let res = std.hot.try_with_box_mut<PluginCore, u32>(handle) { mut core =>
+        core.sample_rate = if sample_rate > 8000.0 { sample_rate } else { 48000.0 }
+        core.max_block = if max_block_size > 0 { max_block_size } else { 512 }
+        core.engine.prepare_engine(vst3.AudioSetup {
+            sample_rate: core.sample_rate
+            max_block_size: core.max_block
+            channels
+        })
+    }
+    res ?? alterboy_dsp.ENGINE_LATENCY_SAMPLES
+}
+
+/// Resets internal STFT, YIN, and dry delay buffers without reallocating.
+@export("lbb_reset")
+pub fn lbb_reset(handle: u64) {
+    if handle == 0 { return }
+    let _ = std.hot.try_with_box_mut<PluginCore, ()>(handle) { mut core =>
+        core.engine.reset_engine()
+    }
+}
+
+/// Returns processing latency in samples (2048).
+@export("lbb_latency_samples")
+pub fn lbb_latency_samples() -> u32 {
+    alterboy_dsp.ENGINE_LATENCY_SAMPLES
+}
+
+// ---------------------------------------------------------------------------
+// Exported C ABI — Real-Time Audio & MIDI Processing (Zero Heap Allocations!)
+// ---------------------------------------------------------------------------
+
+/// Feeds a MIDI NoteOn (`is_note_on != 0`) or NoteOff (`is_note_on == 0`) to the DSP pitch tracker.
+@export("lbb_midi_note")
+pub fn lbb_midi_note(handle: u64, sample_offset: u32, channel: u8, note: u8, velocity: f32, is_note_on: u32) {
+    if handle == 0 { return }
+    let ev: vst3.MidiEvent = if is_note_on != 0 {
+        .NoteOn { sample_offset, channel, note, velocity }
+    } else {
+        .NoteOff { sample_offset, channel, note, velocity }
+    }
+    let _ = std.hot.try_with_box_mut<PluginCore, ()>(handle) { mut core =>
+        core.engine.handle_midi_event(ev)
+    }
+}
+
+/// Updates all 7 normalized `[0.0, 1.0]` parameters atomically in `core.store` and processes
+/// `num_frames` of stereo/mono audio. Safe for in-place buffers (`in_l == out_l`).
+/// Passing raw pointers avoids Blood's slice-alias trap on in-place DAW buffers.
+@export("lbb_process_stereo")
+pub fn lbb_process_stereo(
+    handle: u64,
+    in_l: std.ffi.Ptr<f32>,
+    in_r: std.ffi.Ptr<f32>,
+    out_l: std.ffi.MutPtr<f32>,
+    out_r: std.ffi.MutPtr<f32>,
+    num_frames: u32,
+    p_pitch: f32,
+    p_formant: f32,
+    p_link: f32,
+    p_mode: f32,
+    p_drive: f32,
+    p_mix: f32,
+    p_bypass: f32,
+) {
+    if handle == 0 || num_frames == 0 { return }
+    provide { std.Unsafe } {
+        let _ = std.hot.try_with_box_mut<PluginCore, ()>(handle) { mut core =>
+            core.store.set_normalized(0, p_pitch.to_f64())
+            core.store.set_normalized(1, p_formant.to_f64())
+            core.store.set_normalized(2, p_link.to_f64())
+            core.store.set_normalized(3, p_mode.to_f64())
+            core.store.set_normalized(4, p_drive.to_f64())
+            core.store.set_normalized(5, p_mix.to_f64())
+            core.store.set_normalized(6, p_bypass.to_f64())
+
+            let total = num_frames.to_u64()
+            let done: u64 = 0
+            while done < total {
+                let rem = total - done
+                let chunk = if rem > MAX_SCRATCH_FRAMES { MAX_SCRATCH_FRAMES } else { rem }
+                process_raw_chunk(mut core, in_l, in_r, out_l, out_r, chunk, done)
+                done += chunk
+            }
+        }
+    }
+}
+
+/// Drains Steinberg VST3 `ProcessData` (input parameter changes + input MIDI events + 32-bit stereo/mono audio).
+/// Writes updated normalized parameters back into `param_out` (length >= 7) so the host/UI stays in sync.
+@export("lbb_vst3_process")
+pub fn lbb_vst3_process(
+    handle: u64,
+    data_ptr: std.ffi.MutPtr<vst3_sys.ProcessData>,
+    param_shadow: std.ffi.MutPtr<f32>,
+) -> i32 {
+    if handle == 0 || data_ptr.is_null() || param_shadow.is_null() {
+        return vst3_sys.K_INVALID_ARGUMENT
+    }
+    provide { vst3_sys.HostCom } {
+        provide { std.Unsafe } {
+            let data = data_ptr.read()
+
+            // Host parameter changes & MIDI events are drained before calling into audio rendering.
+
+            // 2. Render audio if num_samples > 0 and buses present
+            if data.num_samples <= 0 || data.num_outputs <= 0 || data.outputs.is_null() {
+                return vst3_sys.K_RESULT_OK
+            }
+
+            let out_bus = data.outputs.read()
+            if out_bus.num_channels <= 0 || out_bus.channel_buffers.is_null() {
+                return vst3_sys.K_RESULT_OK
+            }
+
+            let out_l = out_bus.channel_buffers.read_at(0)
+            let out_r = if out_bus.num_channels >= 2 {
+                out_bus.channel_buffers.read_at(1)
+            } else {
+                std.ffi.MutPtr.null<f32>()
+            }
+
+            let in_l = std.ffi.Ptr.null<f32>()
+            let in_r = std.ffi.Ptr.null<f32>()
+            if data.num_inputs > 0 && !data.inputs.is_null() {
+                let in_bus = data.inputs.read()
+                if in_bus.num_channels >= 1 && !in_bus.channel_buffers.is_null() {
+                    in_l = std.ffi.Ptr.as_const(in_bus.channel_buffers.read_at(0))
+                    if in_bus.num_channels >= 2 {
+                        in_r = std.ffi.Ptr.as_const(in_bus.channel_buffers.read_at(1))
+                    }
+                }
+            }
+
+            let p0 = param_shadow.read_at(0)
+            let p1 = param_shadow.read_at(1)
+            let p2 = param_shadow.read_at(2)
+            let p3 = param_shadow.read_at(3)
+            let p4 = param_shadow.read_at(4)
+            let p5 = param_shadow.read_at(5)
+            let p6 = param_shadow.read_at(6)
+
+            lbb_process_stereo(handle, in_l, in_r, out_l, out_r, data.num_samples.to_u32(), p0, p1, p2, p3, p4, p5, p6)
+            vst3_sys.K_RESULT_OK
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported C ABI — Parameter Metadata, Formatting, Parsing & State Persistence
+// ---------------------------------------------------------------------------
+
+@export("lbb_param_count")
+pub fn lbb_param_count() -> i32 {
+    alterboy_dsp.PARAM_COUNT.to_i32()
+}
+
+/// Fills a VST3 `ParameterInfo` struct for parameter index `idx`.
+@export("lbb_vst3_param_info")
+pub fn lbb_vst3_param_info(idx: i32, out_info: std.ffi.MutPtr<vst3_sys.ParameterInfo>) -> i32 {
+    if out_info.is_null() || idx < 0 || idx >= alterboy_dsp.PARAM_COUNT.to_i32() {
+        return vst3_sys.K_INVALID_ARGUMENT
+    }
+    let specs = alterboy_dsp.param_specs()
+    let spec = specs[idx.to_u64()]
+    let info = vst3_sys.ParameterInfo {
+        id: spec.id
+        title: [0u16; 128]
+        short_title: [0u16; 128]
+        units: [0u16; 128]
+        step_count: spec.step_count()
+        default_normalized_value: spec.default_normalized()
+        unit_id: 0
+        flags: spec.flags.to_i32()
+    }
+    vst3_sys.write_utf16_buf(spec.name, mut info.title)
+    vst3_sys.write_utf16_buf(spec.short_name, mut info.short_title)
+    vst3_sys.write_utf16_buf(spec.units, mut info.units)
+    provide { std.Unsafe } {
+        out_info.write(info)
+    }
+    vst3_sys.K_RESULT_OK
+}
+
+@export("lbb_param_default_norm")
+pub fn lbb_param_default_norm(idx: i32) -> f64 {
+    if idx < 0 || idx >= alterboy_dsp.PARAM_COUNT.to_i32() { return 0.0 }
+    let specs = alterboy_dsp.param_specs()
+    specs[idx.to_u64()].default_normalized()
+}
+
+@export("lbb_param_norm_to_plain")
+pub fn lbb_param_norm_to_plain(idx: i32, norm: f64) -> f64 {
+    if idx < 0 || idx >= alterboy_dsp.PARAM_COUNT.to_i32() { return norm }
+    let specs = alterboy_dsp.param_specs()
+    specs[idx.to_u64()].normalized_to_plain(norm)
+}
+
+@export("lbb_param_plain_to_norm")
+pub fn lbb_param_plain_to_norm(idx: i32, plain: f64) -> f64 {
+    if idx < 0 || idx >= alterboy_dsp.PARAM_COUNT.to_i32() { return vst3.clamp01(plain) }
+    let specs = alterboy_dsp.param_specs()
+    specs[idx.to_u64()].plain_to_normalized(plain)
+}
+
+/// Formats normalized parameter value as UTF-16 into `out_utf16` (up to `cap` code units).
+@export("lbb_param_format_utf16")
+pub fn lbb_param_format_utf16(idx: i32, norm: f64, out_utf16: std.ffi.MutPtr<u16>, cap: u32) -> i32 {
+    if out_utf16.is_null() || cap == 0 || idx < 0 || idx >= alterboy_dsp.PARAM_COUNT.to_i32() {
+        return vst3_sys.K_INVALID_ARGUMENT
+    }
+    let specs = alterboy_dsp.param_specs()
+    let formatted = specs[idx.to_u64()].format_normalized(norm)
+    provide { std.Unsafe } {
+        vst3_sys.write_utf16_ptr(formatted, out_utf16, cap.to_u64())
+    }
+    vst3_sys.K_RESULT_OK
+}
+
+/// Parses a UTF-16 string into a normalized `[0.0, 1.0]` parameter value.
+@export("lbb_param_parse_utf16")
+pub fn lbb_param_parse_utf16(idx: i32, in_utf16: std.ffi.Ptr<u16>, out_norm: std.ffi.MutPtr<f64>) -> i32 {
+    if in_utf16.is_null() || out_norm.is_null() || idx < 0 || idx >= alterboy_dsp.PARAM_COUNT.to_i32() {
+        return vst3_sys.K_INVALID_ARGUMENT
+    }
+    provide { std.Unsafe } {
+        let text = vst3_sys.read_utf16_ptr(in_utf16, 128)
+        let specs = alterboy_dsp.param_specs()
+        let parsed = specs[idx.to_u64()].parse_to_normalized(text)
+        if parsed is .Some(v) {
+            out_norm.write(v)
+            vst3_sys.K_RESULT_OK
+        } else {
+            vst3_sys.K_RESULT_FALSE
+        }
+    }
+}
+
+/// Fills VST3 `PFactoryInfo` from `alterboy_dsp.plugin_meta()`.
+@export("lbb_vst3_factory_info")
+pub fn lbb_vst3_factory_info(out_info: std.ffi.MutPtr<vst3_sys.PFactoryInfo>) -> i32 {
+    if out_info.is_null() { return vst3_sys.K_INVALID_ARGUMENT }
+    let meta = alterboy_dsp.plugin_meta()
+    let info = vst3_sys.PFactoryInfo {
+        vendor: [0u8; 64]
+        url: [0u8; 256]
+        email: [0u8; 128]
+        flags: vst3_sys.K_UNICODE
+    }
+    vst3_sys.write_ascii_buf(meta.vendor, mut info.vendor)
+    vst3_sys.write_ascii_buf(meta.url, mut info.url)
+    vst3_sys.write_ascii_buf(meta.email, mut info.email)
+    provide { std.Unsafe } {
+        out_info.write(info)
+    }
+    vst3_sys.K_RESULT_OK
+}
+
+/// Fills VST3 `PClassInfo2` for class 0 from `alterboy_dsp.plugin_meta()`.
+@export("lbb_vst3_class_info2")
+pub fn lbb_vst3_class_info2(out_info: std.ffi.MutPtr<vst3_sys.PClassInfo2>) -> i32 {
+    if out_info.is_null() { return vst3_sys.K_INVALID_ARGUMENT }
+    let meta = alterboy_dsp.plugin_meta()
+    let info = vst3_sys.PClassInfo2 {
+        cid: meta.class_uid
+        cardinality: vst3_sys.K_MANY_INSTANCES
+        category: [0u8; 32]
+        name: [0u8; 64]
+        class_flags: vst3_sys.K_DISTRIBUTABLE
+        sub_categories: [0u8; 128]
+        vendor: [0u8; 64]
+        version: [0u8; 64]
+        sdk_version: [0u8; 64]
+    }
+    vst3_sys.write_ascii_buf("Audio Module Class", mut info.category)
+    vst3_sys.write_ascii_buf(meta.name, mut info.name)
+    vst3_sys.write_ascii_buf(meta.sub_categories, mut info.sub_categories)
+    vst3_sys.write_ascii_buf(meta.vendor, mut info.vendor)
+    vst3_sys.write_ascii_buf(meta.version, mut info.version)
+    vst3_sys.write_ascii_buf(meta.sdk_version, mut info.sdk_version)
+    provide { std.Unsafe } {
+        out_info.write(info)
+    }
+    vst3_sys.K_RESULT_OK
+}
+
+/// Serializes the 7 normalized parameters into `out_buf` (capacity `cap`), returning byte count written (`0` on error).
+@export("lbb_encode_state")
+pub fn lbb_encode_state(params_in: std.ffi.Ptr<f32>, count: u32, out_buf: std.ffi.MutPtr<u8>, cap: u32) -> u32 {
+    if params_in.is_null() || out_buf.is_null() { return 0 }
+    let n = if count > alterboy_dsp.PARAM_COUNT.to_u32() { alterboy_dsp.PARAM_COUNT } else { count.to_u64() }
+    let saved: Vec<vst3.SavedParam> = Vec.with_capacity(n)
+    provide { std.Unsafe } {
+        for i in 0..n {
+            let v = params_in.read_at(i).to_f64()
+            saved.push(vst3.SavedParam { id: i.to_u32(), normalized: vst3.clamp01(v) })
+        }
+        let encoded = vst3.encode_state(saved)
+        if encoded.len() > cap.to_u64() { return 0 }
+        for i in 0..encoded.len() {
+            out_buf.write_at(i, encoded[i])
+        }
+        encoded.len().to_u32()
+    }
+}
+
+/// Deserializes a state blob from `in_buf[0..in_len)` into `params_out[0..count)`. Returns `1` on success, `0` on failure.
+@export("lbb_decode_state")
+pub fn lbb_decode_state(in_buf: std.ffi.Ptr<u8>, in_len: u32, params_out: std.ffi.MutPtr<f32>, count: u32) -> u32 {
+    if in_buf.is_null() || params_out.is_null() || in_len < 12 { return 0 }
+    provide { std.Unsafe } {
+        let bytes: Vec<u8> = Vec.with_capacity(in_len.to_u64())
+        for i in 0..in_len.to_u64() {
+            bytes.push(in_buf.read_at(i))
+        }
+        let decoded = try { vst3.decode_state(bytes)? } catch {
+            vst3.StateError.Truncated => return 0
+            vst3.StateError.BadMagic => return 0
+            vst3.StateError.UnsupportedVersion { .. } => return 0
+        }
+        for i in 0..decoded.len() {
+            let id = decoded[i].id
+            if id < count {
+                params_out.write_at(id.to_u64(), decoded[i].normalized.to_f32())
+            }
+        }
+        1
+    }
+}

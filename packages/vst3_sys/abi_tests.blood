@@ -1,0 +1,45 @@
+namespace vst3_sys
+
+test "tuid big endian layout matches steinberg macos abi" {
+    let id = iid_funknown()
+    assert(id.bytes[0] == 0x00)
+    assert(id.bytes[8] == 0xC0)
+    assert(id.bytes[15] == 0x46)
+
+    let comp = iid_icomponent()
+    assert(comp.bytes[0] == 0xE8)
+    assert(comp.bytes[1] == 0x31)
+    assert(comp.bytes[2] == 0xFF)
+    assert(comp.bytes[3] == 0x31)
+    assert(comp.bytes[15] == 0x02)
+}
+
+test "abi struct sizes match 64-bit macos vst3 spec" {
+    assert(std.mem.size_of<Tuid>() == 16)
+    assert(std.mem.size_of<PFactoryInfo>() == 452)
+    assert(std.mem.size_of<PClassInfo>() == 116)
+    assert(std.mem.size_of<PClassInfo2>() == 440)
+    assert(std.mem.size_of<BusInfo>() == 276)
+    assert(std.mem.size_of<RoutingInfo>() == 12)
+    assert(std.mem.size_of<ProcessSetup>() == 24)
+    assert(std.mem.size_of<AudioBusBuffers>() == 24)
+    assert(std.mem.size_of<ProcessData>() == 80)
+    assert(std.mem.size_of<ParameterInfo>() == 792)
+    assert(std.mem.size_of<ViewRect>() == 16)
+}
+
+test "utf16 and ascii buffer marshaling" {
+    let buf: [u8; 8] = [0; 8]
+    write_ascii_buf("BloodVST3", mut buf)
+    let ch_b: u8 = 'B'
+    let ch_s: u8 = 'S'
+    assert(buf[0] == ch_b)
+    assert(buf[6] == ch_s)
+    assert(buf[7] == 0)
+
+    let wbuf: [u16; 8] = [0; 8]
+    write_utf16_buf("Pitch", mut wbuf)
+    assert(wbuf[0] == 80u16)
+    assert(wbuf[4] == 104u16)
+    assert(wbuf[5] == 0u16)
+}

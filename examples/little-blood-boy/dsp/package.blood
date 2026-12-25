@@ -1,0 +1,8 @@
+Package {
+    name: "alterboy_dsp"
+    version: "1.0.0"
+    deps: [
+        Dep { name: "vst3", source: .Path { path: "../../../packages/vst3" } }
+        Dep { name: "audio", source: .Blood, caps: [.Fs] }
+    ]
+}
