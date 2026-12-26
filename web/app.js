@@ -85,24 +85,35 @@ function rmsToVu(rms) {
 }
 
 async function ensureAudioEngine() {
-  if (audioCtx && workletNode) {
-    if (audioCtx.state === "suspended") await audioCtx.resume();
+  // Create & resume synchronously inside the click gesture so Safari/iOS/Chrome never stay suspended
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+  const resumePromise = audioCtx.state === "suspended" ? audioCtx.resume() : Promise.resolve();
+  if (workletNode) {
+    await resumePromise;
     return;
   }
   statusBadge.innerHTML = "LOADING <strong>little_blood_boy.wasm</strong>…";
-  audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
-  const resp = await fetch("./little_blood_boy.wasm");
-  if (!resp.ok) throw new Error(`Failed to fetch WASM (${resp.status})`);
-  const wasmBytes = await resp.arrayBuffer();
+  try {
+    const resp = await fetch("./little_blood_boy.wasm");
+    if (!resp.ok) throw new Error(`Failed to fetch WASM (${resp.status})`);
+    const wasmBytes = await resp.arrayBuffer();
 
-  await audioCtx.audioWorklet.addModule("./worklet.js");
-  workletNode = new AudioWorkletNode(audioCtx, "little-blood-boy-processor", {
-    numberOfInputs: 1,
-    numberOfOutputs: 1,
-    outputChannelCount: [2],
-    processorOptions: { wasmBytes },
-  });
-  workletNode.connect(audioCtx.destination);
+    await audioCtx.audioWorklet.addModule("./worklet.js");
+    workletNode = new AudioWorkletNode(audioCtx, "little-blood-boy-processor", {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+      processorOptions: { wasmBytes },
+    });
+    workletNode.connect(audioCtx.destination);
+    await resumePromise;
+    if (audioCtx.state === "suspended") await audioCtx.resume();
+  } catch (err) {
+    statusBadge.innerHTML = `AUDIO ERROR: <strong>${err.message || err}</strong>`;
+    throw err;
+  }
 
   workletNode.port.onmessage = (ev) => {
     const msg = ev.data;
