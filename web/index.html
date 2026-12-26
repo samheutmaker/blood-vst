@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Little Blood Boy — Model 74 · Blood Lang WASM Audio Plugin</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700;800&family=Courier+Prime:wght@700&family=Fraunces:ital,opsz,wght@1,9..144,800&display=swap" rel="stylesheet" />
+  <style>
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at 50% 18%, #221B15 0%, #110D0A 62%, #090705 100%);
+      color: #EFE3CE;
+      font-family: "Barlow Condensed", -apple-system, BlinkMacSystemFont, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+      gap: 18px;
+    }
+
+    /* Slim Studio Transport Dock */
+    .dock {
+      width: 800px;
+      max-width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      background: rgba(24, 19, 15, 0.9);
+      border: 1px solid #3F3327;
+      border-radius: 10px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+      flex-wrap: wrap;
+    }
+    .dock-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn {
+      appearance: none;
+      border: 1px solid #4F4031;
+      background: linear-gradient(180deg, #2B231C 0%, #1B1611 100%);
+      color: #E8D9BE;
+      font-family: "Courier Prime", monospace;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      padding: 7px 12px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+    .btn:hover { border-color: #A88454; color: #FFF4DC; }
+    .btn.active {
+      background: linear-gradient(180deg, #FFB84D 0%, #D9861F 100%);
+      border-color: #FFD68A;
+      color: #140E08;
+      box-shadow: 0 0 14px rgba(255, 184, 77, 0.35);
+    }
+    .badge {
+      font-family: "Courier Prime", monospace;
+      font-size: 11px;
+      color: #9E8A6E;
+      letter-spacing: 0.05em;
+    }
+    .badge strong { color: #FFB84D; }
+
+    /* Hardware Unit — Model 74 Analog Studio (Finalist C) */
+    .unit-wrap {
+      position: relative;
+      width: 800px;
+      max-width: 100%;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid #4A321F;
+      box-shadow: 0 30px 80px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 224, 170, 0.06);
+      display: flex;
+      background: #171411;
+    }
+    .unit-wrap.dragover {
+      box-shadow: 0 0 0 3px #FFB84D, 0 30px 80px rgba(0, 0, 0, 0.72);
+    }
+    .walnut {
+      width: 24px;
+      flex-shrink: 0;
+      position: relative;
+      overflow: hidden;
+    }
+    .walnut.left {
+      background: linear-gradient(90deg, #2A160A 0%, #633B20 45%, #4B2B15 80%, #211007 100%);
+      border-right: 2px solid #8A6B43;
+    }
+    .walnut.right {
+      background: linear-gradient(90deg, #211007 0%, #4B2B15 20%, #633B20 55%, #2A160A 100%);
+      border-left: 2px solid #8A6B43;
+    }
+    .faceplate {
+      flex: 1;
+      min-width: 0;
+      padding: 18px 22px 18px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 15px;
+      background:
+        repeating-linear-gradient(180deg, rgba(255, 242, 214, 0.015) 0px, rgba(255, 242, 214, 0.015) 1px, transparent 1px, transparent 3px),
+        linear-gradient(180deg, #221D18 0%, #191511 55%, #14110E 100%);
+    }
+
+    /* Header */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 10px;
+      border-bottom: 1px solid #3B3126;
+      gap: 10px;
+    }
+    .brand-row { display: flex; align-items: center; gap: 11px; }
+    .brand-title {
+      font-family: "Fraunces", Georgia, serif;
+      font-style: italic;
+      font-weight: 800;
+      font-size: 22px;
+      color: #F2D8A7;
+      line-height: 1;
+      white-space: nowrap;
+    }
+    .brand-sub {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.18em;
+      color: #9E8A6E;
+      white-space: nowrap;
+    }
+    .header-right { display: flex; align-items: center; gap: 13px; }
+    .prog-btn {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 10px;
+      border-radius: 3px;
+      background: #120E0B;
+      border: 1px solid #4A3D2E;
+      cursor: pointer;
+      font-family: "Courier Prime", monospace;
+      font-weight: 700;
+      font-size: 11px;
+      color: #F2D8A7;
+      white-space: nowrap;
+    }
+    .prog-btn:hover { border-color: #9C8058; }
+    .prog-btn span.lbl { color: #9C8565; font-size: 10px; }
+    .pilot-btn {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      cursor: pointer;
+      background: none;
+      border: none;
+      padding: 0;
+      color: #D6C4A5;
+      font-family: "Barlow Condensed", sans-serif;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.16em;
+    }
+    .pilot-btn.bypassed { color: #756858; }
+
+    /* Instrument Bay */
+    .bay {
+      display: flex;
+      align-items: stretch;
+      gap: 13px;
+      height: 150px;
+    }
+    .vu-shell {
+      width: 154px;
+      flex-shrink: 0;
+      background: #120E0A;
+      border-radius: 6px;
+      padding: 6px;
+      border: 2px solid #4A3D2E;
+      box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.9);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    .crt-shell {
+      flex: 1;
+      min-width: 0;
+      background: #0B0805;
+      border-radius: 12px;
+      padding: 9px 12px 8px 12px;
+      border: 3px solid #3C3226;
+      box-shadow: inset 0 4px 18px rgba(0, 0, 0, 0.95);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      overflow: hidden;
+    }
+    .crt-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .crt-tabs { display: flex; gap: 6px; }
+    .crt-tab {
+      font-family: "Courier Prime", monospace;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: #8A6D43;
+      background: transparent;
+      border: none;
+      padding: 2px 7px;
+      border-radius: 2px;
+      cursor: pointer;
+    }
+    .crt-tab.active { background: #FFB84D; color: #120C06; }
+    .crt-readout {
+      font-family: "Courier Prime", monospace;
+      font-size: 10.5px;
+      font-weight: 700;
+      color: #FFB84D;
+      white-space: nowrap;
+    }
+    .crt-foot {
+      display: flex;
+      justify-content: space-between;
+      font-family: "Courier Prime", monospace;
+      font-size: 9px;
+      font-weight: 700;
+      color: #8A6D43;
+    }
+
+    /* Lower Control Deck */
+    .deck {
+      display: flex;
+      align-items: stretch;
+      gap: 13px;
+    }
+    .zone {
+      border: 1px solid #4A3E31;
+      border-radius: 5px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .zone.voice { flex: 1; }
+    .zone.mode { width: 146px; flex-shrink: 0; align-items: center; justify-content: space-between; }
+    .zone.tube { width: 194px; flex-shrink: 0; justify-content: space-between; }
+    .zone-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+    }
+    .zone-head .rule { flex: 1; height: 1px; background: #3D3328; }
+    .zone-head span {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.22em;
+      color: #C4B093;
+    }
+    .zone-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+    }
+    .knob-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      cursor: ns-resize;
+    }
+    .knob-label {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.16em;
+      color: #EFE3CE;
+      white-space: nowrap;
+    }
+    .toggle-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      cursor: pointer;
+      width: 50px;
+    }
+    .toggle-lbl {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      color: #C9B79A;
+    }
+    .toggle-state {
+      font-family: "Courier Prime", monospace;
+      font-size: 9px;
+      font-weight: 700;
+      color: #8A7860;
+    }
+    .toggle-state.on { color: #FFB84D; }
+
+    .mode-wrap {
+      position: relative;
+      width: 126px;
+      height: 112px;
+      cursor: pointer;
+    }
+    .footer-note {
+      font-family: "Courier Prime", monospace;
+      font-size: 11px;
+      color: #8A7860;
+      text-align: center;
+      max-width: 800px;
+      line-height: 1.5;
+    }
+    .footer-note a { color: #FFB84D; text-decoration: none; }
+    .footer-note a:hover { text-decoration: underline; }
+    #fileInput { display: none; }
+  </style>
+</head>
+<body>
+  <!-- Studio Source Transport Dock -->
+  <div class="dock">
+    <div class="dock-group">
+      <button id="btnSynth" class="btn">▶ Play Vocal Loop</button>
+      <button id="btnMic" class="btn">🎤 Live Mic</button>
+      <button id="btnFile" class="btn">📁 Load Audio</button>
+      <input id="fileInput" type="file" accept="audio/*" />
+    </div>
+    <div class="dock-group">
+      <span id="statusBadge" class="badge">BLOOD WASM <strong>75 KB</strong> · CLICK PLAY TO START</span>
+    </div>
+  </div>
+
+  <!-- LittleBloodBoy Model 74 Analog Studio Hardware Unit -->
+  <div id="unitWrap" class="unit-wrap">
+    <div class="walnut left">
+      <svg width="24" height="470" viewBox="0 0 24 470" fill="none">
+        <path d="M5 0 C7 130 3 290 6 470" stroke="#1E0F06" stroke-opacity="0.5" stroke-width="1.6"/>
+        <path d="M11 0 C14 160 9 320 12 470" stroke="#855331" stroke-opacity="0.38" stroke-width="2.2"/>
+        <path d="M18 0 C16 150 20 310 17 470" stroke="#1A0D05" stroke-opacity="0.45" stroke-width="1.3"/>
+      </svg>
+    </div>
+
+    <div class="faceplate">
+      <!-- Header -->
+      <div class="header">
+        <div class="brand-row">
+          <svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="6.2" fill="#4A4136" stroke="#1A1510"/><circle cx="7" cy="7" r="4.8" fill="#6E6151"/><line x1="3.5" y1="5.2" x2="10.5" y2="8.8" stroke="#1B1611" stroke-width="1.6" stroke-linecap="round"/></svg>
+          <span class="brand-title">Little Blood Boy</span>
+          <span class="brand-sub">MODEL 74 · VOCAL HARMONIZER</span>
+        </div>
+        <div class="header-right">
+          <button id="progBtn" class="prog-btn" title="Click to cycle factory presets">
+            <span class="lbl">PROG</span>
+            <span id="progName">04 · QUANTIZE</span>
+          </button>
+          <button id="pilotBtn" class="pilot-btn" title="Click to toggle Active / Bypass">
+            <svg width="20" height="20" viewBox="0 0 20 20">
+              <defs>
+                <radialGradient id="jewelOn" cx="38%" cy="35%" r="65%">
+                  <stop offset="0%" stop-color="#FFE6B8"/><stop offset="35%" stop-color="#FF592B"/>
+                  <stop offset="75%" stop-color="#B81D13"/><stop offset="100%" stop-color="#4A0905"/>
+                </radialGradient>
+                <radialGradient id="jewelOff" cx="38%" cy="35%" r="65%">
+                  <stop offset="0%" stop-color="#6E2C24"/><stop offset="65%" stop-color="#3D1511"/><stop offset="100%" stop-color="#1C0806"/>
+                </radialGradient>
+              </defs>
+              <circle cx="10" cy="10" r="9" fill="#5A4B3A" stroke="#1E1710"/>
+              <circle id="jewelCore" cx="10" cy="10" r="6.8" fill="url(#jewelOn)"/>
+              <polygon points="10,4.5 14,10 10,15.5 6,10" fill="#FFFFFF" fill-opacity="0.20"/>
+            </svg>
+            <span id="pilotLbl">PILOT</span>
+          </button>
+          <svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="6.2" fill="#4A4136" stroke="#1A1510"/><circle cx="7" cy="7" r="4.8" fill="#6E6151"/><line x1="4" y1="9.2" x2="10" y2="4.8" stroke="#1B1611" stroke-width="1.6" stroke-linecap="round"/></svg>
+        </div>
+      </div>
+
+      <!-- Instrument Bay: Twin Cream VU + Curved P3 Amber CRT -->
+      <div class="bay">
+        <div class="vu-shell">
+          <canvas id="vuIn" width="280" height="270" style="width:140px;height:135px;"></canvas>
+        </div>
+
+        <div class="crt-shell">
+          <div class="crt-top">
+            <div class="crt-tabs">
+              <button class="crt-tab active" data-crt="0">FORMANT</button>
+              <button class="crt-tab" data-crt="1">PITCH</button>
+              <button class="crt-tab" data-crt="2">SCOPE</button>
+            </div>
+            <span id="crtReadout" class="crt-readout">A3 → E4 (+7.0 ST)</span>
+          </div>
+          <canvas id="crtCanvas" width="700" height="176" style="width:100%;height:88px;"></canvas>
+          <div id="crtFoot" class="crt-foot">
+            <span>100 Hz</span><span>F1 · 400 Hz</span><span>F2 · 1.2 kHz</span><span>10 kHz</span>
+          </div>
+        </div>
+
+        <div class="vu-shell">
+          <canvas id="vuOut" width="280" height="270" style="width:140px;height:135px;"></canvas>
+        </div>
+      </div>
+
+      <!-- Lower Hardware Deck -->
+      <div class="deck">
+        <div class="zone voice">
+          <div class="zone-head"><div class="rule"></div><span>VOICE SHAPER</span><div class="rule"></div></div>
+          <div class="zone-row">
+            <div class="knob-col" data-param="0">
+              <canvas id="knobPitch" width="232" height="212" style="width:116px;height:106px;"></canvas>
+              <span id="lblPitch" class="knob-label">PITCH (+7.0)</span>
+            </div>
+
+            <div id="linkToggle" class="toggle-col" title="Click to toggle Link">
+              <span class="toggle-lbl">LINK</span>
+              <canvas id="canvasLink" width="92" height="136" style="width:46px;height:68px;"></canvas>
+              <span id="lblLink" class="toggle-state">OFF</span>
+            </div>
+
+            <div class="knob-col" data-param="1">
+              <canvas id="knobFormant" width="232" height="212" style="width:116px;height:106px;"></canvas>
+              <span id="lblFormant" class="knob-label">FORMANT (-3.0)</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="zone mode">
+          <div class="zone-head"><div class="rule"></div><span>MODE</span><div class="rule"></div></div>
+          <div id="modeWrap" class="mode-wrap" title="Click to cycle Transpose / Quantize / Robot">
+            <canvas id="canvasMode" width="252" height="224" style="width:126px;height:112px;"></canvas>
+          </div>
+        </div>
+
+        <div class="zone tube">
+          <div class="zone-head"><div class="rule"></div><span>TUBE STAGE</span><div class="rule"></div></div>
+          <div class="zone-row">
+            <div class="knob-col" data-param="4">
+              <canvas id="knobDrive" width="164" height="164" style="width:82px;height:82px;"></canvas>
+              <span id="lblDrive" class="knob-label">DRIVE 45%</span>
+            </div>
+            <div class="knob-col" data-param="5">
+              <canvas id="knobMix" width="164" height="164" style="width:82px;height:82px;"></canvas>
+              <span id="lblMix" class="knob-label">MIX 85%</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="walnut right">
+      <svg width="24" height="470" viewBox="0 0 24 470" fill="none">
+        <path d="M6 0 C8 150 4 310 7 470" stroke="#1A0D05" stroke-opacity="0.45" stroke-width="1.3"/>
+        <path d="M13 0 C10 160 15 320 12 470" stroke="#855331" stroke-opacity="0.38" stroke-width="2.2"/>
+        <path d="M19 0 C21 130 17 290 18 470" stroke="#1E0F06" stroke-opacity="0.5" stroke-width="1.6"/>
+      </svg>
+    </div>
+  </div>
+
+  <div class="footer-note">
+    Drag knobs vertically · <strong>Shift</strong>-drag for 0.1 st fine tune · Double-click to reset · Drop any WAV/MP3 onto the unit · Keys <strong>A–K</strong> play MIDI notes in <strong>ROBOT</strong> mode<br />
+    100% pure-Blood DSP compiled to 75 KB SIMD128 WebAssembly · <a href="https://github.com/samheutmaker/blood-vst" target="_blank" rel="noreferrer">github.com/samheutmaker/blood-vst</a>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

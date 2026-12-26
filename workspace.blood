@@ -4,5 +4,6 @@ Workspace {
         "packages/vst3",
         "examples/little-blood-boy/dsp",
         "examples/little-blood-boy/plugin",
+        "examples/little-blood-boy/wasm",
     ]
 }

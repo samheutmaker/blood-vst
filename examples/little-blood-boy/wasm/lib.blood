@@ -1,0 +1,184 @@
+/// WebAssembly (`wasm32-unknown-unknown` + SIMD128) entry points for LittleBloodBoy.
+/// Compiles the exact same pure-Blood `alterboy_dsp` engine into a standalone `.wasm`
+/// module suitable for Web Audio `AudioWorkletProcessor` (zero C shims, zero GC).
+namespace alterboy_wasm
+
+pub const MAX_WASM_FRAMES: u64 = 1024
+
+pub struct WasmCore {
+    pub engine: alterboy_dsp.AlterBoyEngine
+    pub store: vst3.ParamStore
+    pub scratch_in_l: Vec<f32>
+    pub scratch_in_r: Vec<f32>
+    pub scratch_out_l: Vec<f32>
+    pub scratch_out_r: Vec<f32>
+}
+
+pub fn WasmCore.new(sample_rate: f64) -> WasmCore {
+    let sr = if sample_rate > 8000.0 { sample_rate } else { 48000.0 }
+    WasmCore {
+        engine: alterboy_dsp.AlterBoyEngine.new(sr)
+        store: vst3.ParamStore.from_specs(alterboy_dsp.param_specs())
+        scratch_in_l: Vec.filled(MAX_WASM_FRAMES, 0.0)
+        scratch_in_r: Vec.filled(MAX_WASM_FRAMES, 0.0)
+        scratch_out_l: Vec.filled(MAX_WASM_FRAMES, 0.0)
+        scratch_out_r: Vec.filled(MAX_WASM_FRAMES, 0.0)
+    }
+}
+
+/// Flat float32 telemetry layout written into linear WASM memory (`tele_out: MutPtr<f32>`, 327 floats = 1308 bytes):
+///   [0]       in_rms
+///   [1]       out_rms
+///   [2]       detected_hz
+///   [3]       target_hz
+///   [4]       voiced (0.0 or 1.0)
+///   [5]       pitch_ratio
+///   [6]       formant_ratio
+///   [7..39]   env_in[32]
+///   [39..71]  env_out[32]
+///   [71..199] scope_dry[128]
+///   [199..327] scope_wet[128]
+pub const TELE_FLOATS: u32 = 327
+
+@export("lbb_wasm_tele_floats")
+pub fn lbb_wasm_tele_floats() -> u32 {
+    TELE_FLOATS
+}
+
+@export("lbb_wasm_latency_samples")
+pub fn lbb_wasm_latency_samples() -> u32 {
+    alterboy_dsp.ENGINE_LATENCY_SAMPLES
+}
+
+@export("lbb_wasm_create")
+pub fn lbb_wasm_create(sample_rate: f64) -> u64 {
+    let core = WasmCore.new(sample_rate)
+    std.hot.box_new_shared(move core)
+}
+
+@export("lbb_wasm_destroy")
+pub fn lbb_wasm_destroy(handle: u64) {
+    if handle == 0 { return }
+    let _ = std.hot.try_box_drop<WasmCore>(handle)
+}
+
+@export("lbb_wasm_prepare")
+pub fn lbb_wasm_prepare(handle: u64, sample_rate: f64, max_block: u32) -> u32 {
+    if handle == 0 { return alterboy_dsp.ENGINE_LATENCY_SAMPLES }
+    let res = std.hot.try_with_box_mut<WasmCore, u32>(handle) { mut core =>
+        core.engine.prepare_engine(vst3.AudioSetup {
+            sample_rate
+            max_block_size: max_block
+            channels: 2
+        })
+    }
+    res ?? alterboy_dsp.ENGINE_LATENCY_SAMPLES
+}
+
+@export("lbb_wasm_reset")
+pub fn lbb_wasm_reset(handle: u64) {
+    if handle == 0 { return }
+    let _ = std.hot.try_with_box_mut<WasmCore, ()>(handle) { mut core =>
+        core.engine.reset_engine()
+    }
+}
+
+@export("lbb_wasm_midi_note")
+pub fn lbb_wasm_midi_note(handle: u64, note: u32, velocity: f32, is_note_on: u32) {
+    if handle == 0 { return }
+    let ev: vst3.MidiEvent = if is_note_on != 0 {
+        .NoteOn { sample_offset: 0, channel: 0, note: (note & 127).to_u8(), velocity }
+    } else {
+        .NoteOff { sample_offset: 0, channel: 0, note: (note & 127).to_u8(), velocity }
+    }
+    let _ = std.hot.try_with_box_mut<WasmCore, ()>(handle) { mut core =>
+        core.engine.handle_midi_event(ev)
+    }
+}
+
+/// Processes `num_frames` of stereo audio from WASM linear memory buffers (`in_l`, `in_r` -> `out_l`, `out_r`)
+/// and writes 327 floats of real-time telemetry into `tele_out` (if non-null).
+/// Strictly zero heap allocations per audio quantum.
+@export("lbb_wasm_process_stereo")
+pub fn lbb_wasm_process_stereo(
+    handle: u64,
+    in_l: std.ffi.Ptr<f32>,
+    in_r: std.ffi.Ptr<f32>,
+    out_l: std.ffi.MutPtr<f32>,
+    out_r: std.ffi.MutPtr<f32>,
+    num_frames: u32,
+    p_pitch: f32,
+    p_formant: f32,
+    p_link: f32,
+    p_mode: f32,
+    p_drive: f32,
+    p_mix: f32,
+    p_bypass: f32,
+    tele_out: std.ffi.MutPtr<f32>,
+) {
+    if handle == 0 || num_frames == 0 { return }
+    provide { std.Unsafe } {
+        let _ = std.hot.try_with_box_mut<WasmCore, ()>(handle) { mut core =>
+            core.store.set_normalized(0, p_pitch.to_f64())
+            core.store.set_normalized(1, p_formant.to_f64())
+            core.store.set_normalized(2, p_link.to_f64())
+            core.store.set_normalized(3, p_mode.to_f64())
+            core.store.set_normalized(4, p_drive.to_f64())
+            core.store.set_normalized(5, p_mix.to_f64())
+            core.store.set_normalized(6, p_bypass.to_f64())
+
+            let total = num_frames.to_u64()
+            let done: u64 = 0
+            let has_in_l = !in_l.is_null()
+            let has_in_r = !in_r.is_null()
+            let has_out_l = !out_l.is_null()
+            let has_out_r = !out_r.is_null()
+
+            while done < total {
+                let rem = total - done
+                let chunk = if rem > MAX_WASM_FRAMES { MAX_WASM_FRAMES } else { rem }
+                for i in 0..chunk {
+                    let idx = done + i
+                    let xl: f32 = if has_in_l { in_l.read_at(idx) } else { 0.0 }
+                    let xr: f32 = if has_in_r { in_r.read_at(idx) } else { xl }
+                    core.scratch_in_l[i] = xl
+                    core.scratch_in_r[i] = xr
+                }
+                let sl_in_l = core.scratch_in_l.items.slice(0, chunk)
+                let sl_in_r = core.scratch_in_r.items.slice(0, chunk)
+                let sl_out_l = core.scratch_out_l.items.slice_mut(0, chunk)
+                let sl_out_r = core.scratch_out_r.items.slice_mut(0, chunk)
+                core.engine.process_block(sl_in_l, sl_in_r, mut sl_out_l, mut sl_out_r, core.store)
+
+                for i in 0..chunk {
+                    let idx = done + i
+                    if has_out_l { out_l.write_at(idx, core.scratch_out_l[i]) }
+                    if has_out_r { out_r.write_at(idx, core.scratch_out_r[i]) }
+                }
+                done += chunk
+            }
+
+            if !tele_out.is_null() {
+                let det_hz = core.engine.tracker.detected_hz()
+                let pr = core.engine.sm_pitch_ratio
+                let fr = core.engine.sm_formant_ratio
+                let v_f: f32 = if core.engine.tracker.is_voiced() { 1.0 } else { 0.0 }
+                tele_out.write_at(0, core.engine.tele_in_rms)
+                tele_out.write_at(1, core.engine.tele_out_rms)
+                tele_out.write_at(2, det_hz)
+                tele_out.write_at(3, det_hz * pr)
+                tele_out.write_at(4, v_f)
+                tele_out.write_at(5, pr)
+                tele_out.write_at(6, fr)
+                for b in 0..32u64 {
+                    tele_out.write_at(7 + b, core.engine.stft_l.vis_env_in[b])
+                    tele_out.write_at(39 + b, core.engine.stft_l.vis_env_out[b])
+                }
+                for i in 0..128u64 {
+                    tele_out.write_at(71 + i, core.engine.tele_scope_dry[i])
+                    tele_out.write_at(199 + i, core.engine.tele_scope_wet[i])
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "alterboy_wasm"
+    version: "1.0.0"
+    deps: [
+        Dep { name: "vst3", source: .Path { path: "../../../packages/vst3" } }
+        Dep { name: "alterboy_dsp", source: .Path { path: "../dsp" }, caps: [.Fs] }
+    ]
+    ffi: Ffi {
+        symbols: ["lbb_wasm_*"]
+    }
+}

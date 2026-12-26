@@ -1,8 +1,10 @@
 # blood-vst
 
-A Steinberg **VST3** (and macOS **AUv2**) audio plugin library for the [Blood](https://github.com/anomalyco/blood) programming language (`v0.0.20`), complete with **LittleBloodBoy** — an example Soundtoys Little AlterBoy-inspired vocal pitch, formant, quantize, robot, and tube-drive plugin that passes Apple `auval` and loads natively in **Logic Pro** and **GarageBand** on Apple Silicon macOS.
+A Steinberg **VST3**, macOS **AUv2**, and **WebAssembly (`wasm32` SIMD128)** audio plugin SDK for the [Blood](https://github.com/anomalyco/blood) programming language (`v0.0.20`), complete with **LittleBloodBoy (Model 74)** — an example Soundtoys Little AlterBoy-inspired vocal pitch, formant, quantize, robot, and tube-drive processor that passes Apple `auval`, loads natively in **Logic Pro** and **GarageBand**, and runs live in any browser via Web Audio `AudioWorklet`.
 
-![LittleBloodBoy Vintage Cocoa UI](docs/little-blood-boy-ui.png)
+**[Try the Live WASM Demo in Your Browser →](https://samheutmaker.github.io/blood-vst/)**
+
+![LittleBloodBoy Model 74 Analog Studio UI](docs/little-blood-boy-ui.png)
 
 ## Install the Blood VST3 Library
 
@@ -10,17 +12,17 @@ Add the packages directly via Blood's built-in Git package manager:
 
 ```sh
 # Pure-Blood VST3 SDK (zero capabilities, zero FFI required):
-blood pkg add github:samheutmaker/blood-vst@v0.1.0 --path=packages/vst3
+blood pkg add github:samheutmaker/blood-vst@v0.3.0 --path=packages/vst3
 
 # Raw VST3 COM ABI + host COM trampolines (opt-in FFI):
-blood pkg add github:samheutmaker/blood-vst@v0.1.0 --path=packages/vst3_sys --allow-ffi
+blood pkg add github:samheutmaker/blood-vst@v0.3.0 --path=packages/vst3_sys --allow-ffi
 
 blood pkg lock
 ```
 
 ## Repository Structure
 
-Capability boundaries isolate all `ffi` / `std.Unsafe` code to the lowest layer:
+Capability boundaries isolate all `ffi` / `std.Unsafe` code cleanly:
 
 ```text
 ├── packages/
@@ -29,42 +31,46 @@ Capability boundaries isolate all `ffi` / `std.Unsafe` code to the lowest layer:
 ├── examples/
 │   └── little-blood-boy/
 │       ├── dsp/                   # Pure-Blood LittleBloodBoy DSP engine (zero FFI; reuses Blood pkg/audio primitives)
-│       └── plugin/                # Blood C-ABI bridge (`std.hot` handles) + macOS VST3 / AUv2 (`aufx` + `aumf`) / Vintage Cocoa UI
+│       ├── plugin/                # Blood C-ABI bridge (`std.hot` handles) + macOS VST3 / AUv2 (`aufx` + `aumf`) / Model 74 Cocoa UI
+│       └── wasm/                  # Zero-import wasm32-unknown-unknown SIMD128 exports (75 KB .wasm)
+├── web/                           # Zero-build Web Audio AudioWorklet + Model 74 browser studio (deployed to GitHub Pages)
 ├── scripts/
 │   ├── build.sh                   # Builds Blood staticlib, LittleBloodBoy.vst3, and LittleBloodBoy.component
+│   ├── build_wasm.sh              # Builds web/little_blood_boy.wasm (wasm32 SIMD128) & verifies DSP in Bun/Node
 │   ├── install.sh                 # Installs into ~/Library/Audio/Plug-Ins/{VST3,Components}, codesigns, refreshes AU cache
-│   └── validate.sh                # Runs blood check, blood test, C VST3 host validator, and Apple auval (aufx + aumf)
+│   └── validate.sh                # Full 6-stage gate: blood check, blood test, VST3 harness, Apple auval (aufx+aumf), WASM test
 └── tests/
     ├── vst3_host_harness.c        # Standalone C VST3 host validator (dlopen, COM vtables, IBStream, IEventList, in-place DSP)
-    └── render_ui_snapshot.m       # Renders the AUv2 AUCocoaUIBase NSView to PNG via AudioToolbox
+    ├── live_au_host.m             # Standalone macOS live AUv2 desktop host (AUGraph + Model 74 Cocoa UI)
+    ├── render_ui_snapshot.m       # Renders live audio-driven AUv2 Cocoa UI to PNG
+    └── test_wasm.mjs              # WebAssembly DSP & telemetry test harness
 ```
 
-## LittleBloodBoy Example Plugin
+## Build, Install & Validate
 
-### Real-Time DSP Architecture (`examples/little-blood-boy/dsp`)
-- Strictly effect-free (`needs {}`, `fails {}`) and verified in `blood test` under Blood's `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` gate.
-- **Pitch & Formant:** Dual-mono streaming STFT Phase Vocoder (`N = 2048`, 75% overlap, Laroche-Dolson identity phase locking) + liftered real cepstrum independent formant shifting.
-- **Modes:** `Transpose` (-12..+12 st), `Quantize` (real-time mono-summed `audio.YinDetector` chromatic snap), and `Robot` (pitch-locked monotone / MIDI vocoder).
-- **Drive & Mix:** 2× oversampled HIIR halfband asymmetric tube saturation (`audio.TapeSaturator`) + exact 2048-sample latency-compensated dry/wet crossfade.
-
-### Build, Install & Validate (macOS arm64)
-
+### macOS Native (VST3 + AUv2 for Logic Pro & GarageBand)
 Requires Blood `0.0.20+` (`~/.blood/bin/blood`) and Apple Clang (`xcode-select --install`).
 
 ```sh
-./scripts/build.sh      # Build LittleBloodBoy.vst3 & LittleBloodBoy.component into ./build/
+./scripts/build.sh      # Build LittleBloodBoy.vst3 & LittleBloodBoy.component
 ./scripts/install.sh    # Install to ~/Library/Audio/Plug-Ins/{VST3,Components} & codesign
-./scripts/validate.sh   # Run full Blood + VST3 + Apple auval validation suite
+./scripts/validate.sh   # Run full Blood + VST3 + AUv2 + WASM validation suite
 ```
 
-### Loading in Logic Pro & GarageBand
+### WebAssembly (`wasm32-unknown-unknown` + SIMD128)
+Requires `wasm-ld` (`brew install lld`).
 
-Logic Pro and GarageBand load Audio Units (`.component`) natively rather than `.vst3`. `LittleBloodBoy.component` registers **two** Apple-validated AUv2 plugins sharing the same Blood DSP engine and custom Cocoa faceplate:
+```sh
+./scripts/build_wasm.sh                # Compiles alterboy_wasm -> web/little_blood_boy.wasm (75 KB)
+python3 -m http.server 8742 -d web     # Open http://localhost:8742 in Chrome/Safari
+```
 
-1. **Audio / Vocal Tracks (`aufx`):** `Audio Units -> BloodAudio -> LittleBloodBoy` — drop directly onto any mono or stereo audio channel strip.
-2. **MIDI-Controlled Robot (`aumf`):** Create a Software Instrument track, pick `AU MIDI-Controlled Effects -> BloodAudio -> LittleBloodBoy (MIDI)`, route vocals into Side Chain, set Mode to **ROBOT**, and play melodies over MIDI.
+## Using in Logic Pro & GarageBand
 
-For VST3 hosts (Reaper, Ableton Live, Cubase, Bitwig, Studio One), use `~/Library/Audio/Plug-Ins/VST3/LittleBloodBoy.vst3`.
+`LittleBloodBoy.component` registers **two** Apple-validated AUv2 plugins sharing the same Blood DSP engine and 60 fps Model 74 Cocoa UI:
+
+1. **Audio / Vocal Tracks (`aufx`):** `Audio Units -> BloodAudio -> LittleBloodBoy` — insert directly on any mono or stereo channel strip.
+2. **MIDI-Controlled Robot (`aumf`):** Create a Software Instrument track, choose `AU MIDI-Controlled Effects -> BloodAudio -> LittleBloodBoy (MIDI)`, route vocals into Side Chain, set Mode to **ROBOT**, and play melodies over MIDI.
 
 ## License
 
