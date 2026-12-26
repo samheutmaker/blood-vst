@@ -258,7 +258,7 @@ int main(int argc, char **argv) {
     ViewRect vr = {0};
     assert(vvtbl->getSize(view, &vr) == 0);
     printf("  IPlugView NSView size: %dx%d\n", vr.r - vr.l, vr.b - vr.t);
-    assert((vr.r - vr.l) == 640 && (vr.b - vr.t) == 268);
+    assert((vr.r - vr.l) == 800 && (vr.b - vr.t) == 450);
     vvtbl->release(view);
 
     /* State save/restore round-trip */

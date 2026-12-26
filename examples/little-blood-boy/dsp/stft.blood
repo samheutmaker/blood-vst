@@ -2,12 +2,14 @@
 /// - Laroche & Dolson Scaled Identity Phase Locking (reduces vocal phasiness)
 /// - Independent Formant Shifting via Liftered Real Cepstrum spectral envelope warping
 /// - Exact COLA `sqrt(Hann)` windowing (75% overlap, N=2048, hop=512)
+/// - 32-band log-frequency spectral envelope snapshots for live 60 fps UI visualization
 /// Uses Blood's first-party `pkg/audio` `fft_radix2_inplace`, `ifft_radix2_inplace`, and `hann_window`.
 namespace alterboy_dsp
 
 pub const STFT_N: u64 = 2048
 pub const STFT_HOP: u64 = 512
 pub const STFT_HALF: u64 = 1025 // STFT_N / 2 + 1
+pub const TELE_BANDS: u64 = 32
 
 /// Wraps angle in radians into `(-PI, PI]`.
 @inline
@@ -46,19 +48,36 @@ pub struct StftChannel {
     priv out_phase: Vec<f32>
     priv peak_bin: Vec<u32>
     priv peak_rot: Vec<f32>
+
+    // Live 32-band log-spaced spectral telemetry (100 Hz .. 10 kHz, normalized 0..1)
+    pub vis_env_in: Vec<f32>
+    pub vis_env_out: Vec<f32>
+    priv vis_bin_lut: Vec<u32>
+}
+
+priv fn build_log_bin_lut(sample_rate: f32) -> Vec<u32> {
+    let lut: Vec<u32> = Vec.filled(TELE_BANDS, 1u32)
+    let f_min: f32 = 100.0
+    let f_max: f32 = 10000.0
+    let ratio = f_max / f_min
+    let bin_hz = sample_rate / STFT_N.to_f32()
+    for b in 0..TELE_BANDS {
+        let t = b.to_f32() / (TELE_BANDS - 1).to_f32()
+        let hz = f_min * std.f32.pow(ratio, t)
+        let bin = std.num.clamp(std.f32.round(hz / bin_hz).to_u64(), 1u64, STFT_HALF - 2)
+        lut[b] = bin.to_u32()
+    }
+    lut
 }
 
 pub fn StftChannel.new(sample_rate: f32) -> StftChannel {
     let sr = if sample_rate > 8000.0 { sample_rate } else { 48000.0 }
-    // Periodic Hann window `h[i]` sums to 2.0 at 75% overlap (hop = N/4).
-    // Using `sqrt(h[i] * 0.5)` for both analysis and synthesis gives exact 1.0 COLA unity!
     let hann = audio.hann_window(STFT_N)
     let win: Vec<f32> = Vec.filled(STFT_N, 0.0)
     for i in 0..STFT_N {
         let v = hann[i] * 0.5
         win[i] = if v > 0.0 { std.f32.sqrt(v) } else { 0.0 }
     }
-    // Quefrency cutoff ~ sr / 1250 Hz (keeps vocal tract formants, strips pitch harmonics)
     let qc = std.num.clamp((sr / 1250.0).to_u64(), 16u64, 96u64)
 
     StftChannel {
@@ -83,6 +102,9 @@ pub fn StftChannel.new(sample_rate: f32) -> StftChannel {
         out_phase: Vec.filled(STFT_HALF, 0.0)
         peak_bin: Vec.filled(STFT_HALF, 0u32)
         peak_rot: Vec.filled(STFT_HALF, 0.0)
+        vis_env_in: Vec.filled(TELE_BANDS, 0.0)
+        vis_env_out: Vec.filled(TELE_BANDS, 0.0)
+        vis_bin_lut: build_log_bin_lut(sr)
     }
 }
 
@@ -90,6 +112,7 @@ pub fn StftChannel.set_sample_rate(mut ch: StftChannel, sample_rate: f32) {
     let sr = if sample_rate > 8000.0 { sample_rate } else { 48000.0 }
     ch.sample_rate = sr
     ch.lifter_cutoff = std.num.clamp((sr / 1250.0).to_u64(), 16u64, 96u64)
+    ch.vis_bin_lut = build_log_bin_lut(sr)
 }
 
 @budget(max_heap_allocs: 0)
@@ -107,7 +130,54 @@ pub fn StftChannel.reset(mut ch: StftChannel) {
         ch.prev_phase[k] = 0.0
         ch.syn_phase[k] = 0.0
     }
+    for b in 0..TELE_BANDS {
+        ch.vis_env_in[b] = 0.0
+        ch.vis_env_out[b] = 0.0
+    }
     ch.fifo_pos = 0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mag_to_norm_db(m: f32) -> f32 {
+    // Maps linear FFT magnitude into a smooth 0..1 display height (~ -60 dB .. +6 dB)
+    let safe = if m > 1.0e-5 { m } else { 1.0e-5 }
+    let db = 20.0 * std.f32.log10(safe / 128.0)
+    audio.clamp_f32((db + 58.0) / 56.0, 0.0, 1.0)
+}
+
+/// Captures smooth 32-band input & formant-warped envelopes for real-time CRT display.
+@budget(max_heap_allocs: 0)
+priv fn StftChannel.update_vis_envelopes(mut ch: StftChannel, fr: f32, has_cep: bool) {
+    let max_bin_f = (STFT_HALF - 1).to_f32()
+    let smooth: f32 = 0.35
+    for b in 0..TELE_BANDS {
+        let bin = ch.vis_bin_lut[b].to_u64()
+        let raw_in = if has_cep {
+            ch.env[bin]
+        } else {
+            // Local 3-bin average magnitude when cepstrum bypassed
+            0.25 * ch.mag[bin - 1] + 0.5 * ch.mag[bin] + 0.25 * ch.mag[bin + 1]
+        }
+        let src_f = bin.to_f32() / fr
+        let raw_out = if src_f >= max_bin_f {
+            if has_cep { ch.env[STFT_HALF - 1] } else { ch.mag[STFT_HALF - 1] }
+        } else if src_f < 1.0 {
+            if has_cep { ch.env[1] } else { ch.mag[1] }
+        } else {
+            let i0 = std.f32.floor(src_f).to_u64()
+            let frac = src_f - i0.to_f32()
+            if has_cep {
+                ch.env[i0] + frac * (ch.env[i0 + 1] - ch.env[i0])
+            } else {
+                ch.mag[i0] + frac * (ch.mag[i0 + 1] - ch.mag[i0])
+            }
+        }
+        let n_in = mag_to_norm_db(raw_in)
+        let n_out = mag_to_norm_db(raw_out)
+        ch.vis_env_in[b] = ch.vis_env_in[b] + smooth * (n_in - ch.vis_env_in[b])
+        ch.vis_env_out[b] = ch.vis_env_out[b] + smooth * (n_out - ch.vis_env_out[b])
+    }
 }
 
 /// Computes smooth vocal-tract spectral envelope `ch.env[0..STFT_HALF]` using a
@@ -127,7 +197,6 @@ priv fn StftChannel.compute_cepstral_envelope(mut ch: StftChannel) {
     }
     audio.ifft_radix2_inplace(mut ch.cep_re, mut ch.cep_im, STFT_N)
 
-    // Cosine-tapered low-time lifter keeping quefrencies [0..qc] and mirror [N-qc..N)
     let qc = ch.lifter_cutoff
     let taper = 8u64
     let hi = qc + taper
@@ -156,28 +225,34 @@ priv fn StftChannel.compute_cepstral_envelope(mut ch: StftChannel) {
 }
 
 /// Processes one STFT hop frame with independent `pitch_ratio` and `formant_ratio`.
-/// When `robot_mode` is true, locks bin phases to zero-dispersion harmonic synthesis.
+/// Set `capture_vis` true on left channel so UI gets live 32-band formant telemetry at ~94 Hz.
 @budget(max_heap_allocs: 0)
-priv fn StftChannel.process_frame(mut ch: StftChannel, pitch_ratio: f32, formant_ratio: f32, robot_mode: bool) {
+priv fn StftChannel.process_frame(mut ch: StftChannel, pitch_ratio: f32, formant_ratio: f32, robot_mode: bool, capture_vis: bool) {
     let pr = audio.clamp_f32(pitch_ratio, 0.25, 4.0)
     let fr = audio.clamp_f32(formant_ratio, 0.35, 3.0)
 
-    // 1. Window current input frame into FFT buffers
     for i in 0..STFT_N {
         ch.fft_re[i] = ch.in_fifo[i] * ch.win[i]
         ch.fft_im[i] = 0.0
     }
 
-    // Unity fast-path: bypass spectral warping when pitch & formant are neutral and not in robot mode
     let near_unity = !robot_mode && (pr - 1.0) > -0.001 && (pr - 1.0) < 0.001 && (fr - 1.0) > -0.001 && (fr - 1.0) < 0.001
     if near_unity {
         for i in 0..STFT_N {
             ch.out_accum[i] = ch.out_accum[i] + ch.in_fifo[i] * ch.win[i] * ch.win[i]
         }
+        if capture_vis {
+            audio.fft_radix2_inplace(mut ch.fft_re, mut ch.fft_im, STFT_N)
+            for k in 0..STFT_HALF {
+                let re = ch.fft_re[k]
+                let im = ch.fft_im[k]
+                ch.mag[k] = std.f32.sqrt(re * re + im * im)
+            }
+            ch.update_vis_envelopes(1.0, false)
+        }
         return
     }
 
-    // 2. Forward FFT -> polar (magnitude, phase) & instantaneous bin frequency
     audio.fft_radix2_inplace(mut ch.fft_re, mut ch.fft_im, STFT_N)
 
     let exp_step = std.f32.TAU * STFT_HOP.to_f32() / STFT_N.to_f32()
@@ -192,7 +267,6 @@ priv fn StftChannel.process_frame(mut ch: StftChannel, pitch_ratio: f32, formant
         ch.true_freq[k] = (k.to_f32() * exp_step + dp) / STFT_HOP.to_f32()
     }
 
-    // 3. Spectral envelope extraction for independent formant preservation / shifting
     let need_formant = (fr - pr) < -0.002 || (fr - pr) > 0.002 || (fr - 1.0) < -0.002 || (fr - 1.0) > 0.002
     if need_formant {
         ch.compute_cepstral_envelope()
@@ -202,7 +276,11 @@ priv fn StftChannel.process_frame(mut ch: StftChannel, pitch_ratio: f32, formant
         }
     }
 
-    // 4. Identify local magnitude peaks & assign nearest peak (Laroche & Dolson phase locking)
+    if capture_vis {
+        ch.update_vis_envelopes(fr, need_formant)
+    }
+
+    // Laroche & Dolson Scaled Identity Phase Locking
     let last_peak: u32 = 0
     for k in 0..STFT_HALF {
         let is_pk = if k > 1 && k + 1 < STFT_HALF {
@@ -215,7 +293,6 @@ priv fn StftChannel.process_frame(mut ch: StftChannel, pitch_ratio: f32, formant
         }
         ch.peak_bin[k] = last_peak
     }
-    // Refine region-of-influence boundaries to midpoint between consecutive peaks
     let next_peak: u32 = (STFT_HALF - 1).to_u32()
     let idx = STFT_HALF
     while idx > 0 {
@@ -231,14 +308,12 @@ priv fn StftChannel.process_frame(mut ch: StftChannel, pitch_ratio: f32, formant
         }
     }
 
-    // Clear synthesis bins
     for k in 0..STFT_HALF {
         ch.out_mag[k] = 0.0
         ch.out_phase[k] = 0.0
         ch.peak_rot[k] = 0.0
     }
 
-    // 5. Propagate peak synthesis phases & map shifted excitation bins
     let hop_f = STFT_HOP.to_f32()
     for k in 0..STFT_HALF {
         let dst_f = k.to_f32() * pr
@@ -249,7 +324,6 @@ priv fn StftChannel.process_frame(mut ch: StftChannel, pitch_ratio: f32, formant
             let is_peak_self = ch.peak_bin[k].to_u64() == k
             if is_peak_self {
                 let next_syn = if robot_mode {
-                    // Robot mode locks phase strictly to the target bin grid for classic vocoder tone
                     wrap_phase(ch.syn_phase[dst] + dst.to_f32() * exp_step)
                 } else {
                     wrap_phase(ch.syn_phase[dst] + ch.true_freq[k] * pr * hop_f)
@@ -257,7 +331,6 @@ priv fn StftChannel.process_frame(mut ch: StftChannel, pitch_ratio: f32, formant
                 ch.syn_phase[dst] = next_syn
                 ch.peak_rot[k] = wrap_phase(next_syn - ch.phase[k])
             }
-            // Keep strongest contributor's phase at each destination bin, accumulate magnitude
             if exc_mag > ch.out_mag[dst] {
                 let pk = ch.peak_bin[k].to_u64()
                 let rot = ch.peak_rot[pk]
@@ -275,7 +348,6 @@ priv fn StftChannel.process_frame(mut ch: StftChannel, pitch_ratio: f32, formant
         }
     }
 
-    // 6. Re-apply formant-warped spectral envelope `env[m / fr]` (linear interpolation)
     let max_bin_f = (STFT_HALF - 1).to_f32()
     for m in 0..STFT_HALF {
         let final_mag = if need_formant {
@@ -288,7 +360,6 @@ priv fn StftChannel.process_frame(mut ch: StftChannel, pitch_ratio: f32, formant
                 let e0 = ch.env[i0]
                 let e1 = ch.env[i0 + 1]
                 let warped_env = e0 + frac * (e1 - e0)
-                // Clamp extreme formant boosts to prevent instability
                 let safe_env = audio.clamp_f32(warped_env, 0.0, 24.0)
                 ch.out_mag[m] * safe_env
             }
@@ -309,17 +380,14 @@ priv fn StftChannel.process_frame(mut ch: StftChannel, pitch_ratio: f32, formant
     ch.fft_im[0] = 0.0
     ch.fft_im[STFT_HALF - 1] = 0.0
 
-    // 7. Inverse FFT & COLA overlap-add
     audio.ifft_radix2_inplace(mut ch.fft_re, mut ch.fft_im, STFT_N)
     for i in 0..STFT_N {
         ch.out_accum[i] = ch.out_accum[i] + audio.denorm_guard(ch.fft_re[i] * ch.win[i])
     }
 }
 
-/// Processes one audio sample through the streaming STFT vocoder.
-/// Latency is exactly `STFT_N` (2048) samples. Strictly zero heap allocations.
 @budget(max_heap_allocs: 0)
-pub fn StftChannel.step(mut ch: StftChannel, x: f32, pitch_ratio: f32, formant_ratio: f32, robot_mode: bool) -> f32 {
+pub fn StftChannel.step(mut ch: StftChannel, x: f32, pitch_ratio: f32, formant_ratio: f32, robot_mode: bool, capture_vis: bool) -> f32 {
     let latency_offset = STFT_N - STFT_HOP
     ch.in_fifo[latency_offset + ch.fifo_pos] = audio.denorm_guard(x)
     let out_sample = ch.out_fifo[ch.fifo_pos]
@@ -327,9 +395,8 @@ pub fn StftChannel.step(mut ch: StftChannel, x: f32, pitch_ratio: f32, formant_r
 
     if ch.fifo_pos >= STFT_HOP {
         ch.fifo_pos = 0
-        ch.process_frame(pitch_ratio, formant_ratio, robot_mode)
+        ch.process_frame(pitch_ratio, formant_ratio, robot_mode, capture_vis)
 
-        // Emit next STFT_HOP samples from overlap-add accumulator & shift buffers by STFT_HOP
         for i in 0..STFT_HOP {
             ch.out_fifo[i] = ch.out_accum[i]
         }

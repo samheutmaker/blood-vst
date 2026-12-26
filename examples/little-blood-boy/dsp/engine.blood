@@ -1,13 +1,10 @@
 /// Complete real-time LittleBloodBoy DSP engine implementing `vst3.Plugin`.
-/// Signal flow:
-///   Input (L/R)
-///     ├──► [Latency-Compensated Dry Delay Line (2048 samples)] ───────────────────────┐
-///     └──► [Mono-Summed YIN PitchTracker] ──► target_pitch_ratio                      │
-///                                                   │                                 ▼
-///          [Dual-Mono STFT Phase Vocoder + Cepstral Formant] ──► [2x TapeSaturator] ──► [Mix] ──► Out
+/// Publishes zero-allocation live telemetry (VU RMS, detected/target Hz, 32-band formant envelopes,
+/// and zero-crossing triggered 128-sample dry/wet scope waves) for 60 fps hardware UI visualization.
 namespace alterboy_dsp
 
 pub const ENGINE_LATENCY_SAMPLES: u32 = 2048
+pub const SCOPE_POINTS: u64 = 128
 
 /// Stereo fixed-delay ring buffer for exact dry/wet phase alignment (zero comb filtering).
 pub struct StereoDelay {
@@ -52,20 +49,29 @@ pub fn StereoDelay.step(mut d: StereoDelay, x_l: f32, x_r: f32) -> (f32, f32) {
 /// Complete LittleBloodBoy vocal pitch / formant / drive processor.
 pub struct AlterBoyEngine {
     priv sample_rate: f32
-    priv stft_l: StftChannel
+    pub stft_l: StftChannel
     priv stft_r: StftChannel
-    priv tracker: PitchTracker
+    pub tracker: PitchTracker
     priv dry_delay: StereoDelay
     priv saturator: audio.TapeSaturator
 
     // Smoothed parameter state (click-free automation)
-    priv sm_pitch_ratio: f32
-    priv sm_formant_ratio: f32
+    pub sm_pitch_ratio: f32
+    pub sm_formant_ratio: f32
     priv sm_drive: f32
     priv sm_mix: f32
     priv sm_bypass: f32
     priv alpha_fast: f32
     priv alpha_param: f32
+
+    // Live zero-allocation telemetry state (read after each block by lock-free UI snapshot)
+    pub tele_in_rms: f32
+    pub tele_out_rms: f32
+    pub tele_scope_dry: Vec<f32>
+    pub tele_scope_wet: Vec<f32>
+    priv scope_ring_dry: Vec<f32>
+    priv scope_ring_wet: Vec<f32>
+    priv scope_write: u64
 }
 
 pub fn AlterBoyEngine.new(sample_rate: f64) -> AlterBoyEngine {
@@ -86,10 +92,16 @@ pub fn AlterBoyEngine.new(sample_rate: f64) -> AlterBoyEngine {
         sm_bypass: 0.0
         alpha_fast: audio.tau_ms_coeff(3.0, sr)
         alpha_param: audio.tau_ms_coeff(12.0, sr)
+        tele_in_rms: 0.0
+        tele_out_rms: 0.0
+        tele_scope_dry: Vec.filled(SCOPE_POINTS, 0.0)
+        tele_scope_wet: Vec.filled(SCOPE_POINTS, 0.0)
+        scope_ring_dry: Vec.filled(512, 0.0)
+        scope_ring_wet: Vec.filled(512, 0.0)
+        scope_write: 0
     }
 }
 
-/// Updates sample rate & resets internal delay/STFT buffers (called on non-RT thread).
 pub fn AlterBoyEngine.prepare_engine(mut eng: AlterBoyEngine, setup: vst3.AudioSetup) -> u32 {
     let sr = if setup.sample_rate > 8000.0 { setup.sample_rate.to_f32() } else { 48000.0 }
     eng.sample_rate = sr
@@ -111,6 +123,17 @@ pub fn AlterBoyEngine.reset_engine(mut eng: AlterBoyEngine) {
     eng.dry_delay.reset()
     eng.sm_pitch_ratio = 1.0
     eng.sm_formant_ratio = 1.0
+    eng.tele_in_rms = 0.0
+    eng.tele_out_rms = 0.0
+    for i in 0..SCOPE_POINTS {
+        eng.tele_scope_dry[i] = 0.0
+        eng.tele_scope_wet[i] = 0.0
+    }
+    for i in 0..512u64 {
+        eng.scope_ring_dry[i] = 0.0
+        eng.scope_ring_wet[i] = 0.0
+    }
+    eng.scope_write = 0
 }
 
 @budget(max_heap_allocs: 0)
@@ -133,7 +156,6 @@ pub fn AlterBoyEngine.process_block(
     if n == 0 || in_l.len() < n || out_r.len() < n { return }
     let has_r = in_r.len() >= n
 
-    // Read atomic parameters once per block
     let pitch_norm = store.get_normalized_f32(PARAM_PITCH.to_u64())
     let formant_norm = store.get_normalized_f32(PARAM_FORMANT.to_u64())
     let link_on = store.get_normalized_f32(PARAM_LINK.to_u64()) >= 0.5
@@ -154,15 +176,17 @@ pub fn AlterBoyEngine.process_block(
     let robot_mode = mode == MODE_ROBOT
     let pitch_alpha = if mode == MODE_TRANSPOSE { eng.alpha_param } else { eng.alpha_fast }
 
+    let in_sq_sum: f32 = 0.0
+    let out_sq_sum: f32 = 0.0
+
     for i in 0..n {
         let xl = in_l[i]
         let xr = if has_r { in_r[i] } else { xl }
 
-        // Feed mono-summed signal into zero-alloc YIN tracker
         let mono = 0.5 * (xl + xr)
+        in_sq_sum += mono * mono
         eng.tracker.push_sample(mono)
 
-        // Compute target pitch & formant ratios and smooth them
         let target_pr = eng.tracker.target_pitch_ratio(mode, pitch_st)
         let target_fr = if link_on {
             target_pr
@@ -176,14 +200,11 @@ pub fn AlterBoyEngine.process_block(
         eng.sm_mix = eng.sm_mix + eng.alpha_param * (mix_target - eng.sm_mix)
         eng.sm_bypass = eng.sm_bypass + eng.alpha_fast * (bypass_target - eng.sm_bypass)
 
-        // Latency-compensated dry path
         let (dry_l, dry_r) = eng.dry_delay.step(xl, xr)
 
-        // Dual-mono STFT phase vocoder + cepstral formant shifter
-        let voc_l = eng.stft_l.step(xl, eng.sm_pitch_ratio, eng.sm_formant_ratio, robot_mode)
-        let voc_r = eng.stft_r.step(xr, eng.sm_pitch_ratio, eng.sm_formant_ratio, robot_mode)
+        let voc_l = eng.stft_l.step(xl, eng.sm_pitch_ratio, eng.sm_formant_ratio, robot_mode, true)
+        let voc_r = eng.stft_r.step(xr, eng.sm_pitch_ratio, eng.sm_formant_ratio, robot_mode, false)
 
-        // 2x oversampled asymmetric tube/tape drive (skipped cleanly when drive == 0)
         let (wet_l, wet_r) = if eng.sm_drive > 0.001 {
             let grit = eng.sm_drive * 0.92
             let warm = 0.35 + eng.sm_drive * 0.55
@@ -192,14 +213,46 @@ pub fn AlterBoyEngine.process_block(
             (voc_l, voc_r)
         }
 
-        // Dry/wet mix + smooth bypass crossfade
         let m = eng.sm_mix
         let mixed_l = dry_l + m * (wet_l - dry_l)
         let mixed_r = dry_r + m * (wet_r - dry_r)
 
         let bp = eng.sm_bypass
-        out_l[i] = audio.denorm_guard(mixed_l + bp * (dry_l - mixed_l))
-        out_r[i] = audio.denorm_guard(mixed_r + bp * (dry_r - mixed_r))
+        let yl = audio.denorm_guard(mixed_l + bp * (dry_l - mixed_l))
+        let yr = audio.denorm_guard(mixed_r + bp * (dry_r - mixed_r))
+        out_l[i] = yl
+        out_r[i] = yr
+
+        let out_mono = 0.5 * (yl + yr)
+        out_sq_sum += out_mono * out_mono
+
+        // Record aligned dry & wet samples into 512-sample scope ring buffer
+        let dry_mono = 0.5 * (dry_l + dry_r)
+        eng.scope_ring_dry[eng.scope_write] = dry_mono
+        eng.scope_ring_wet[eng.scope_write] = out_mono
+        eng.scope_write = (eng.scope_write + 1) & 511
+    }
+
+    // Update block RMS levels
+    let inv_n = 1.0 / n.to_f32()
+    eng.tele_in_rms = std.f32.sqrt(in_sq_sum * inv_n)
+    eng.tele_out_rms = std.f32.sqrt(out_sq_sum * inv_n)
+
+    // Extract 128-sample rising-zero-crossing triggered scope snapshot (every 2nd sample = ~5.3 ms window @ 48 kHz)
+    let search_start = (eng.scope_write + 128) & 511
+    let trig = search_start
+    for k in 1..256u64 {
+        let p0 = (search_start + k - 1) & 511
+        let p1 = (search_start + k) & 511
+        if eng.scope_ring_wet[p0] <= 0.0 && eng.scope_ring_wet[p1] > 0.0 {
+            trig = p1
+            break
+        }
+    }
+    for i in 0..SCOPE_POINTS {
+        let idx = (trig + i * 2) & 511
+        eng.tele_scope_dry[i] = eng.scope_ring_dry[idx]
+        eng.tele_scope_wet[i] = eng.scope_ring_wet[idx]
     }
 }
 

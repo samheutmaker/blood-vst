@@ -160,3 +160,8 @@ pub fn PitchTracker.target_pitch_ratio(mut pt: PitchTracker, mode: u32, pitch_st
 pub fn PitchTracker.detected_hz(pt: PitchTracker) -> f32 {
     pt.detected_hz
 }
+
+@budget(max_heap_allocs: 0)
+pub fn PitchTracker.is_voiced(pt: PitchTracker) -> bool {
+    pt.voiced
+}

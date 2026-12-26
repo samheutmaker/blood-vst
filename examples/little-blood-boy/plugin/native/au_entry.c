@@ -86,6 +86,10 @@ typedef struct LbbAuInstance {
     float *out_buf[2];
     UInt32 buf_cap;
 
+    /* Lock-free double-buffered 60 fps DSP telemetry */
+    alterboy_plugin_LbbTelemetry tele_buf[2];
+    _Atomic uint32_t tele_idx;
+
     PropListener listeners[LBB_MAX_LISTENERS];
     int num_listeners;
     RenderNotify notifies[LBB_MAX_NOTIFIES];
@@ -329,6 +333,9 @@ static OSStatus au_get_prop_info(void *self, AudioUnitPropertyID prop, AudioUnit
         case kAudioUnitProperty_CPULoad:
             REQUIRE_GLOBAL_ELEM0(scope, elem);
             sz = sizeof(Float32); wr = false; break;
+        case LBB_AU_PROP_TELEMETRY:
+            REQUIRE_GLOBAL_ELEM0(scope, elem);
+            sz = sizeof(LbbTelemetryC); wr = false; break;
         default:
             return kAudioUnitErr_InvalidProperty;
     }
@@ -464,6 +471,14 @@ static OSStatus au_get_prop(void *self, AudioUnitPropertyID prop, AudioUnitScope
             *(Float32 *)out_data = 0.02f;
             *io_size = sizeof(Float32);
             return noErr;
+        case LBB_AU_PROP_TELEMETRY: {
+            REQUIRE_GLOBAL_ELEM0(scope, elem);
+            if (*io_size < sizeof(LbbTelemetryC)) return kAudio_ParamError;
+            uint32_t idx = atomic_load_explicit(&inst->tele_idx, memory_order_acquire) & 1u;
+            memcpy(out_data, &inst->tele_buf[idx], sizeof(LbbTelemetryC));
+            *io_size = sizeof(LbbTelemetryC);
+            return noErr;
+        }
         case kAudioUnitProperty_ParameterList: {
             if (scope == kAudioUnitScope_Input || scope == kAudioUnitScope_Output) {
                 *io_size = 0; return noErr;
@@ -854,7 +869,8 @@ static OSStatus au_render(
     }
 
     float bp = inst->bypass_prop ? 1.0f : au_get_norm(inst, 6);
-    lbb_process_stereo(
+    uint32_t next_tele = (atomic_load_explicit(&inst->tele_idx, memory_order_relaxed) ^ 1u) & 1u;
+    lbb_process_stereo_tele(
         inst->blood_handle,
         in_l, in_r, out_l, out_r, in_frames,
         au_get_norm(inst, 0),
@@ -863,8 +879,10 @@ static OSStatus au_render(
         au_get_norm(inst, 3),
         au_get_norm(inst, 4),
         au_get_norm(inst, 5),
-        bp
+        bp,
+        &inst->tele_buf[next_tele]
     );
+    atomic_store_explicit(&inst->tele_idx, next_tele, memory_order_release);
 
     if (io_flags) *io_flags &= ~kAudioUnitRenderAction_OutputIsSilence;
 

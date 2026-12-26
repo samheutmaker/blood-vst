@@ -432,3 +432,92 @@ pub fn lbb_decode_state(in_buf: std.ffi.Ptr<u8>, in_len: u32, params_out: std.ff
         1
     }
 }
+/// Flat C-ABI real-time telemetry snapshot written by Blood after each audio block
+/// into the host's double-buffered lock-free telemetry slot (zero audio-thread allocations).
+@repr(C) @derive(Copy)
+pub struct LbbTelemetry {
+    pub in_rms: f32
+    pub out_rms: f32
+    pub detected_hz: f32
+    pub target_hz: f32
+    pub voiced: u32
+    pub pitch_ratio: f32
+    pub formant_ratio: f32
+    pub env_in: [f32; 32]
+    pub env_out: [f32; 32]
+    pub scope_dry: [f32; 128]
+    pub scope_wet: [f32; 128]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_telemetry(core: PluginCore, out_ptr: std.ffi.MutPtr<LbbTelemetry>) needs { std.Unsafe } {
+    if out_ptr.is_null() { return }
+    let det_hz = core.engine.tracker.detected_hz()
+    let pr = core.engine.sm_pitch_ratio
+    let fr = core.engine.sm_formant_ratio
+    let v_u32: u32 = if core.engine.tracker.is_voiced() { 1 } else { 0 }
+    let snap = LbbTelemetry {
+        in_rms: core.engine.tele_in_rms
+        out_rms: core.engine.tele_out_rms
+        detected_hz: det_hz
+        target_hz: det_hz * pr
+        voiced: v_u32
+        pitch_ratio: pr
+        formant_ratio: fr
+        env_in: [0.0; 32]
+        env_out: [0.0; 32]
+        scope_dry: [0.0; 128]
+        scope_wet: [0.0; 128]
+    }
+    for b in 0..32u64 {
+        snap.env_in[b] = core.engine.stft_l.vis_env_in[b]
+        snap.env_out[b] = core.engine.stft_l.vis_env_out[b]
+    }
+    for i in 0..128u64 {
+        snap.scope_dry[i] = core.engine.tele_scope_dry[i]
+        snap.scope_wet[i] = core.engine.tele_scope_wet[i]
+    }
+    out_ptr.write(snap)
+}
+
+/// Processes `num_frames` of stereo/mono audio AND writes a fresh lock-free `LbbTelemetry` snapshot.
+@export("lbb_process_stereo_tele")
+pub fn lbb_process_stereo_tele(
+    handle: u64,
+    in_l: std.ffi.Ptr<f32>,
+    in_r: std.ffi.Ptr<f32>,
+    out_l: std.ffi.MutPtr<f32>,
+    out_r: std.ffi.MutPtr<f32>,
+    num_frames: u32,
+    p_pitch: f32,
+    p_formant: f32,
+    p_link: f32,
+    p_mode: f32,
+    p_drive: f32,
+    p_mix: f32,
+    p_bypass: f32,
+    tele_out: std.ffi.MutPtr<LbbTelemetry>,
+) {
+    if handle == 0 || num_frames == 0 { return }
+    provide { std.Unsafe } {
+        let _ = std.hot.try_with_box_mut<PluginCore, ()>(handle) { mut core =>
+            core.store.set_normalized(0, p_pitch.to_f64())
+            core.store.set_normalized(1, p_formant.to_f64())
+            core.store.set_normalized(2, p_link.to_f64())
+            core.store.set_normalized(3, p_mode.to_f64())
+            core.store.set_normalized(4, p_drive.to_f64())
+            core.store.set_normalized(5, p_mix.to_f64())
+            core.store.set_normalized(6, p_bypass.to_f64())
+
+            let total = num_frames.to_u64()
+            let done: u64 = 0
+            while done < total {
+                let rem = total - done
+                let chunk = if rem > MAX_SCRATCH_FRAMES { MAX_SCRATCH_FRAMES } else { rem }
+                process_raw_chunk(mut core, in_l, in_r, out_l, out_r, chunk, done)
+                done += chunk
+            }
+            write_telemetry(core, tele_out)
+        }
+    }
+}

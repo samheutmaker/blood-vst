@@ -166,6 +166,10 @@ struct LbbVst3Plugin {
     float *in_copy_l;
     float *in_copy_r;
     uint32_t copy_cap;
+
+    /* Lock-free double-buffered 60 fps DSP telemetry */
+    alterboy_plugin_LbbTelemetry tele_buf[2];
+    _Atomic uint32_t tele_idx;
 };
 
 static inline float plugin_get_param(LbbVst3Plugin *p, uint32_t id) {
@@ -271,6 +275,13 @@ static void ui_cb_end_edit(void *ctx, uint32_t id) {
     if (p && p->component_handler) vst3_host_handler_end_edit(p->component_handler, id);
 }
 
+static void ui_cb_get_telemetry(void *ctx, LbbTelemetryC *out_tele) {
+    LbbVst3Plugin *p = (LbbVst3Plugin *)ctx;
+    if (!p || !out_tele) return;
+    uint32_t idx = atomic_load_explicit(&p->tele_idx, memory_order_acquire) & 1u;
+    memcpy(out_tele, &p->tele_buf[idx], sizeof(LbbTelemetryC));
+}
+
 static int32_t view_qi(void *self, const uint8_t iid[16], void **obj) {
     LbbVst3View *v = (LbbVst3View *)self;
     if (!obj || !iid) return kInvalidArgument;
@@ -315,6 +326,7 @@ static int32_t view_attached(void *self, void *parent, const char *type) {
         .begin_edit = ui_cb_begin_edit,
         .perform_edit = ui_cb_perform_edit,
         .end_edit = ui_cb_end_edit,
+        .get_telemetry = ui_cb_get_telemetry,
     };
     v->nsview = lbb_ui_attach_to_nsview(parent, cb);
     return v->nsview ? kResultOk : kInternalError;
@@ -668,7 +680,8 @@ static int32_t proc_process(void *s, vst3_sys_ProcessData *data) {
         in_r = p->in_copy_r;
     }
 
-    lbb_process_stereo(
+    uint32_t next_tele = (atomic_load_explicit(&p->tele_idx, memory_order_relaxed) ^ 1u) & 1u;
+    lbb_process_stereo_tele(
         p->blood_handle,
         in_l, in_r, out_l, out_r, n,
         plugin_get_param(p, 0),
@@ -677,8 +690,10 @@ static int32_t proc_process(void *s, vst3_sys_ProcessData *data) {
         plugin_get_param(p, 3),
         plugin_get_param(p, 4),
         plugin_get_param(p, 5),
-        plugin_get_param(p, 6)
+        plugin_get_param(p, 6),
+        &p->tele_buf[next_tele]
     );
+    atomic_store_explicit(&p->tele_idx, next_tele, memory_order_release);
     out_bus->silence_flags = 0;
     return kResultOk;
 }
